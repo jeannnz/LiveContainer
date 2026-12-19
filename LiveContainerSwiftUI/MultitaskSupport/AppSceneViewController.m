@@ -13,6 +13,7 @@
 #import "LCSharedUtils.h"
 #import "utils.h"
 #import "UIKitPrivate+MultitaskSupport.h"
+#include <signal.h>
 
 @interface AppSceneViewController()
 @property int resizeDebounceToken;
@@ -72,28 +73,48 @@
     }
     
     NSURL *docURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+    bool isSharedApp = false;
+    NSBundle* bundle = [LCSharedUtils findBundleWithBundleId:bundleId isSharedAppOut:&isSharedApp];
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"LCSharePrivateDataWithLiveProcess"]) {
-        NSData* bookmarkData = [docURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
-        [bookmarks addObject:bookmarkData];
-    } else {
-        bool isSharedApp = false;
-        NSBundle* bundle = [LCSharedUtils findBundleWithBundleId:bundleId isSharedAppOut:&isSharedApp];
-        // when mutlitask with private app, we can restrict its sandbox to only its own container
-        if (!isSharedApp) {
-            NSURL *dataURL = [docURL URLByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", dataUUID]];
-            NSURL *tweaksURL = [docURL URLByAppendingPathComponent:@"Tweaks"];
-            [bookmarks addObject:[bundle.bundleURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0]];
-            NSData* containerBookmark = [dataURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
-            if(containerBookmark) {
-                [bookmarks addObject:containerBookmark];
+        NSData* docBookmark = [docURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if (docBookmark) {
+            [bookmarks addObject:docBookmark];
+        }
+    }
+    if (!isSharedApp) {
+        NSURL *dataURL = [docURL URLByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", dataUUID]];
+        NSURL *tweaksURL = [docURL URLByAppendingPathComponent:@"Tweaks"];
+        if (bundle.bundleURL) {
+            NSData *bundleBookmark = [bundle.bundleURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+            if (bundleBookmark) {
+                [bookmarks addObject:bundleBookmark];
             }
-            [bookmarks addObject:[tweaksURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0]];
+        }
+        NSData* containerBookmark = [dataURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if(containerBookmark) {
+            [bookmarks addObject:containerBookmark];
+        }
+        NSData* tweaksBookmark = [tweaksURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if (tweaksBookmark) {
+            [bookmarks addObject:tweaksBookmark];
+        }
+    } else {
+        // Shared apps live in the App Group, but TweakLoader still reads individual tweaks
+        // from LiveContainer's own Documents/Tweaks. Pass a security-scoped bookmark for
+        // that folder so the LiveProcess extension can read our tweak dylibs.
+        NSURL *lcTweaksURL = [docURL URLByAppendingPathComponent:@"Tweaks"];
+        NSData *lcTweaksBookmark = [lcTweaksURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+        if (lcTweaksBookmark) {
+            [bookmarks addObject:lcTweaksBookmark];
         }
     }
     item.userInfo = userInfo;
     
     __weak typeof(self) weakSelf = self;
     [_extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
+        if (error.localizedDescription.length > 0 && weakSelf.dataUUID.length > 0) {
+            [MultitaskManager recordLaunchErrorWithContainer:weakSelf.dataUUID message:error.localizedDescription];
+        }
         [weakSelf appTerminationCleanUp];
         [weakSelf.delegate appSceneVC:weakSelf didInitializeWithError:error];
     }];
@@ -102,15 +123,19 @@
     }];
     [_extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
         if(identifier) {
+            [MultitaskManager clearLaunchErrorWithContainer:self.dataUUID];
             [MultitaskManager registerMultitaskContainerWithContainer:self.dataUUID];
             self.identifier = identifier;
             self.pid = [self.extension pidForRequestIdentifier:self.identifier];
+            [MultitaskManager registerMultitaskControllerWithContainer:self.dataUUID controller:self];
             [delegate appSceneVC:self didInitializeWithError:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self setUpAppPresenter];
             });
         } else {
-            NSError* error = [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Failed to start app. Child process has unexpectedly crashed"}];
+            NSString *msg = @"Failed to start app. Child process has unexpectedly crashed";
+            [MultitaskManager recordLaunchErrorWithContainer:self.dataUUID message:msg];
+            NSError* error = [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: msg}];
             [delegate appSceneVC:self didInitializeWithError:error];
         }
     }];
@@ -242,8 +267,44 @@
     if(self.isAppRunning) {
         [self.extension _kill:SIGTERM];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self.extension _kill:SIGKILL];
+            if (self.isAppRunning) {
+                [self.extension _kill:SIGKILL];
+            }
         });
+    }
+}
+
+- (void)terminateWithGraceInterval:(NSTimeInterval)graceSeconds {
+    if (!self.isAppRunning) {
+        return;
+    }
+    // Transition hosted scene to background first so Unity / UIKit guest apps flush NSUserDefaults
+    if (self.presenter && self.presenter.scene) {
+        [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.foreground = NO;
+        }];
+    }
+    NSTimeInterval clampedGrace = graceSeconds < 0.1 ? 0.1 : graceSeconds;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.isAppRunning) {
+            return;
+        }
+        [self.extension _kill:SIGTERM];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clampedGrace * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.isAppRunning) {
+                [self.extension _kill:SIGKILL];
+            }
+        });
+    });
+}
+
+- (void)forceTerminateImmediately {
+    if (!self.isAppRunning) {
+        return;
+    }
+    [self.extension _kill:SIGKILL];
+    if (self.pid > 0) {
+        kill(self.pid, SIGKILL);
     }
 }
 
@@ -343,7 +404,7 @@
         return;
     }
     _isAppTerminationCleanUpCalled = true;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_block_t cleanupBlock = ^{
         if(self.sceneID) {
             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
         }
@@ -361,7 +422,12 @@
         
         [self.delegate appSceneVCAppDidExit:self];
         [MultitaskManager unregisterMultitaskContainerWithContainer:self.dataUUID];
-    });
+    };
+    if ([NSThread isMainThread]) {
+        cleanupBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanupBlock);
+    }
 }
 
 - (void)setBackgroundNotificationEnabled:(bool)enabled {

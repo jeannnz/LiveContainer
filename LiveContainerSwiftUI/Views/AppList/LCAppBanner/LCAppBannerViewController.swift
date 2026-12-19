@@ -11,6 +11,10 @@ struct LCAppBannerConfiguration {
     let model: LCAppModel
     let dynamicColors: Bool
     let darkModeIcon: Bool
+    let runButtonTitleOverride: String?
+    let isRunButtonHidden: Bool
+    let isRunButtonBusy: Bool
+    let customRunAction: (() -> Void)?
 }
 
 
@@ -62,13 +66,21 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
     func update(
         model: LCAppModel,
         dynamicColors: Bool,
-        darkModeIcon: Bool
+        darkModeIcon: Bool,
+        runButtonTitleOverride: String? = nil,
+        isRunButtonHidden: Bool = false,
+        isRunButtonBusy: Bool = false,
+        customRunAction: (() -> Void)? = nil
     ) {
         loadViewIfNeeded()
         configuration = LCAppBannerConfiguration(
             model: model,
             dynamicColors: dynamicColors,
-            darkModeIcon: darkModeIcon
+            darkModeIcon: darkModeIcon,
+            runButtonTitleOverride: runButtonTitleOverride,
+            isRunButtonHidden: isRunButtonHidden,
+            isRunButtonBusy: isRunButtonBusy,
+            customRunAction: customRunAction
         )
         refreshView()
     }
@@ -79,7 +91,10 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             appInfo: configuration.model.appInfo,
             dynamicColors: configuration.dynamicColors,
             darkModeIcon: configuration.darkModeIcon,
-            traitCollection: traitCollection
+            traitCollection: traitCollection,
+            runButtonTitle: configuration.runButtonTitleOverride,
+            isRunButtonHidden: configuration.isRunButtonHidden,
+            isRunButtonBusy: configuration.isRunButtonBusy
         )
     }
 
@@ -92,6 +107,10 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
     }
 
     @objc private func runButtonTapped() {
+        if let customRunAction = configuration.customRunAction {
+            customRunAction()
+            return
+        }
         if #available(iOS 16.0, *),
            let currentDataFolder = configuration.model.uiSelectedContainer?.folderName,
            MultitaskManager.isUsing(container: currentDataFolder) {
@@ -277,10 +296,24 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             delegate.removeApp(app: configuration.model)
 
             if shouldRemoveAppFolders {
+                let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
                 for container in containers {
                     let dataUUID = container.folderName
-                    try fileManager.removeItem(at: LCPath.dataPath.appendingPathComponent(dataUUID))
-                    LCUtils.removeAppKeychain(dataUUID: dataUUID)
+                    container.reloadInfoPlist()
+                    let gid = container.keychainGroupId
+                    let isExclusive = LCKeychainStore.shared.isGroupExclusive(
+                        gid,
+                        forContainer: dataUUID,
+                        knownDescriptors: descriptors
+                    )
+                    if container.storageBookMark == nil {
+                        let folderURL = container.containerURL
+                        if fileManager.fileExists(atPath: folderURL.path) {
+                            try fileManager.removeItem(at: folderURL)
+                        }
+                    }
+                    LCUtils.removeAppKeychain(dataUUID: dataUUID, groupId: gid, isExclusive: isExclusive)
+                    LCControlBindingStore.shared.emergencyUnbind(containerUUID: dataUUID)
                     DataManager.shared.model.appDataFolderNames.removeAll { $0 == dataUUID }
                 }
             }

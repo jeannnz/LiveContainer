@@ -507,15 +507,10 @@ struct LCAppSettingsView: View {
         
         sharedModel.appDataFolderNames.append(newName)
         let newContainer = LCContainer(folderName: newName, name: displayName, isShared: model.uiIsShared)
-        // assign keychain group
-        var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
-        for i in 0..<SharedModel.keychainAccessGroupCount {
-            keychainGroupSet.insert(i)
-        }
-        for container in model.uiContainers {
-            keychainGroupSet.remove(container.keychainGroupId)
-        }
-        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+        let knownDescriptors = LCMaterialService.shared.collectAllKnownDescriptors()
+        guard let freeKeyChainGroup = LCKeychainStore.shared.allocateUniqueGroupId(knownDescriptors: knownDescriptors) else {
+            try? fm.removeItem(at: dest)
+            sharedModel.appDataFolderNames.removeAll(where: { $0 == newName })
             errorInfo = "lc.container.notEnoughKeychainGroup".loc
             errorShow = true
             return
@@ -570,27 +565,18 @@ struct LCAppSettingsView: View {
                 }
             }
             if container == nil {
-                // it's an empty folder, we assign a new keychain group to it.
+                // it's an empty folder, we assign a globally unique keychain group to it.
                 container = LCContainer(infoDict: ["folderName": url.lastPathComponent, "name": url.lastPathComponent, "bookmarkData": bookmark], isShared: false)
-                // assign keychain group
-                var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
-                for i in 0..<SharedModel.keychainAccessGroupCount {
-                    keychainGroupSet.insert(i)
-                }
-                for container in model.uiContainers {
-                    keychainGroupSet.remove(container.keychainGroupId)
-                }
-                guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+                let knownDescriptors = LCMaterialService.shared.collectAllKnownDescriptors()
+                guard let freeKeyChainGroup = LCKeychainStore.shared.allocateUniqueGroupId(knownDescriptors: knownDescriptors) else {
                     errorInfo = "lc.container.notEnoughKeychainGroup".loc
                     errorShow = true
                     return
                 }
                 
-//                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                    if container!.bookmarkResolved {
-                        container!.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
-                    }
-//                }
+                if container!.bookmarkResolved {
+                    container!.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
+                }
             }
             model.uiContainers.append(container!)
             appInfo.containers = model.uiContainers;
@@ -857,23 +843,21 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
             return
         }
         
+        var extraUsedGroups = Set<Int>()
+        let baseDescriptors = LCMaterialService.shared.collectAllKnownDescriptors()
         for folderName in containers {
             let newContainer = LCContainer(folderName: folderName, name: folderName, isShared: false)
             newContainer.loadName()
             if newContainer.keychainGroupId == -1 {
-                // assign keychain group for old containers
-                var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-                for i in 0..<SharedModel.keychainAccessGroupCount {
-                    keychainGroupSet.insert(i)
-                }
-                for container in model.uiContainers {
-                    keychainGroupSet.remove(container.keychainGroupId)
-                }
-                guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+                guard let freeKeyChainGroup = LCKeychainStore.shared.allocateUniqueGroupId(
+                    excluding: extraUsedGroups,
+                    knownDescriptors: baseDescriptors
+                ) else {
                     errorInfo = "lc.container.notEnoughKeychainGroup".loc
                     errorShow = true
                     return
                 }
+                extraUsedGroups.insert(freeKeyChainGroup)
                 newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
             }
 

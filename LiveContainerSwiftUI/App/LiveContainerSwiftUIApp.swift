@@ -73,6 +73,33 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
         }
         Task {
             await Self.initMiscellaneous()
+            await MainActor.run {
+                LCControlAgent.shared.startIfNeeded()
+                Self.consumePendingManagedLaunchIfNeeded()
+            }
+        }
+    }
+
+    @MainActor
+    private static func consumePendingManagedLaunchIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard let pendingBundle = defaults.string(forKey: "LCPendingManagedLaunchBundle"),
+              let pendingContainer = defaults.string(forKey: "LCPendingManagedLaunchContainer") else {
+            return
+        }
+        defaults.removeObject(forKey: "LCPendingManagedLaunchBundle")
+        defaults.removeObject(forKey: "LCPendingManagedLaunchContainer")
+        let allApps = DataManager.shared.model.apps + DataManager.shared.model.hiddenApps
+        guard let targetApp = allApps.first(where: { $0.appInfo.relativeBundlePath == pendingBundle || $0.bundleIdentifier == pendingBundle }) else {
+            return
+        }
+        Task {
+            if (targetApp.appInfo.isLocked || targetApp.appInfo.isHidden) && !DataManager.shared.model.isHiddenAppUnlocked {
+                guard (try? await LCUtils.authenticateUser()) == true else {
+                    return
+                }
+            }
+            try? await targetApp.runApp(multitask: true, containerFolderName: pendingContainer)
         }
     }
     private static func initMiscellaneous() async {

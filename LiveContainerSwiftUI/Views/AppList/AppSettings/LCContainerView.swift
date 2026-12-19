@@ -113,6 +113,40 @@ struct LCContainerView : View {
                         }
                     }
                 }
+                
+                Section {
+                    NavigationLink {
+                        LCContainerKeychainView(container: container, appIdentifier: delegate.getBundleId())
+                    } label: {
+                        Text("lc.keychain.title".loc)
+                    }
+
+                    if let bound = LCControlBindingStore.shared.binding(for: container.folderName) {
+                        HStack {
+                            Text("lc.control.boundAccount".loc)
+                            Spacer()
+                            Text("\(bound.accountId) · \(bound.statusBadgeText)")
+                                .font(.caption)
+                                .foregroundStyle(bound.blockLaunch ? .orange : .green)
+                        }
+                    }
+                    if LCControlBindingStore.shared.isConfigured && !inUse {
+                        Button {
+                            Task {
+                                do {
+                                    let bid = try await LCControlAgent.shared.manualUploadContainerBackup(containerUUID: container.folderName)
+                                    successInfo = "\("lc.control.uploadSuccess".loc) (#\(bid))"
+                                    successShow = true
+                                } catch {
+                                    errorInfo = error.localizedDescription
+                                    errorShow = true
+                                }
+                            }
+                        } label: {
+                            Text("lc.control.uploadBackup".loc)
+                        }
+                    }
+                }
 
                 Section {
                     if inUse {
@@ -220,7 +254,7 @@ struct LCContainerView : View {
                 removeKeychainAlert.close(result: false)
             }
         } message: {
-            Text("lc.container.removeKeychainDesc".loc)
+            Text(keychainCleanMessage)
         }
         .onAppear() {
             container.reloadInfoPlist()
@@ -229,7 +263,7 @@ struct LCContainerView : View {
             }
             settingsBundle = delegate.getSettingsBundle()
             runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName)
-            inUse = runningLC != nil
+            inUse = (runningLC != nil) || MultitaskManager.isUsing(container: container.folderName)
         }
         
     }
@@ -269,12 +303,36 @@ struct LCContainerView : View {
             errorShow = true
             return
         }
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "lc.container.inUse".loc
+            errorShow = true
+            return
+        }
         guard let ans = await removeContainerAlert.open(), ans else {
             return
         }
+        container.reloadInfoPlist()
+        let groupId = container.keychainGroupId
+        let folderName = container.folderName
+        let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
+        let isExclusive = LCKeychainStore.shared.isGroupExclusive(
+            groupId,
+            forContainer: folderName,
+            knownDescriptors: descriptors
+        )
         do {
-            let fm = FileManager.default
-            try fm.removeItem(at: container.containerURL)
+            if container.storageBookMark == nil {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: container.containerURL.path) {
+                    try fm.removeItem(at: container.containerURL)
+                }
+            }
+            _ = try? LCKeychainStore.shared.deleteForContainer(
+                groupId: groupId,
+                containerName: folderName,
+                isExclusive: isExclusive
+            )
+            LCControlBindingStore.shared.emergencyUnbind(containerUUID: folderName)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -291,9 +349,28 @@ struct LCContainerView : View {
             errorShow = true
             return
         }
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "lc.container.inUse".loc
+            errorShow = true
+            return
+        }
         
         dismiss()
         delegate.unbindContainer(container: container)
+    }
+    
+    var keychainCleanMessage: String {
+        let gid = container.keychainGroupId
+        let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
+        let isExclusive = LCKeychainStore.shared.isGroupExclusive(
+            gid,
+            forContainer: container.folderName,
+            knownDescriptors: descriptors
+        )
+        if gid < 0 || !isExclusive {
+            return "lc.container.removeKeychainDesc".loc
+        }
+        return "lc.keychain.cleanGroupDesc".localizeWithFormat(LCKeychainStore.shared.displayGroupSuffix(for: gid))
     }
     
     func cleanUpKeychain() async {
@@ -302,11 +379,42 @@ struct LCContainerView : View {
             errorShow = true
             return
         }
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "lc.container.inUse".loc
+            errorShow = true
+            return
+        }
         guard let ans = await removeKeychainAlert.open(), ans else {
             return
         }
         
-        LCUtils.removeAppKeychain(dataUUID: container.folderName)
+        container.reloadInfoPlist()
+        let groupId = container.keychainGroupId
+        let folderName = container.folderName
+        let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
+        let isExclusive = LCKeychainStore.shared.isGroupExclusive(
+            groupId,
+            forContainer: folderName,
+            knownDescriptors: descriptors
+        )
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                _ = try LCKeychainStore.shared.deleteForContainer(
+                    groupId: groupId,
+                    containerName: folderName,
+                    isExclusive: isExclusive
+                )
+            }.value
+            if isExclusive {
+                successInfo = "lc.keychain.cleanDone".localizeWithFormat(LCKeychainStore.shared.displayGroupSuffix(for: groupId))
+            } else {
+                successInfo = "lc.keychain.cleanScopedDone".loc
+            }
+            successShow = true
+        } catch {
+            errorInfo = (error as? LCKeychainError)?.errorDescription ?? error.localizedDescription
+            errorShow = true
+        }
     }
     
     func deleteData() async {

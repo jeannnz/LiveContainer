@@ -17,6 +17,8 @@ class LCAppModel: ObservableObject, Hashable {
     @Published var isSigningInProgress = false
     @Published var signProgress = 0.0
     private var observer : NSKeyValueObservation?
+    private let launchLock = NSLock()
+    private var isLaunchInFlight = false
     
     @Published var uiIsJITNeeded : Bool {
         didSet {
@@ -221,48 +223,124 @@ class LCAppModel: ObservableObject, Hashable {
         hasher.combine(ObjectIdentifier(self))
     }
     
+    private func beginLaunchTransaction() -> Bool {
+        launchLock.lock()
+        defer { launchLock.unlock() }
+        if isLaunchInFlight {
+            return false
+        }
+        isLaunchInFlight = true
+        return true
+    }
+
+    private func endLaunchTransaction() {
+        launchLock.lock()
+        isLaunchInFlight = false
+        launchLock.unlock()
+    }
+
     // You should let LCAppModel.runApp to decide whether to run in multitask mode, but you may override the multitask parameter if necessary
-    func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil) async throws{
-        if isAppRunning {
+    func runApp(
+        multitask: Bool? = nil,
+        containerFolderName : String? = nil,
+        bundleIdOverride : String? = nil,
+        urlStr : String? = nil,
+        forceJIT: Bool? = nil,
+        preAcquiredLeaseId: String? = nil
+    ) async throws{
+        guard beginLaunchTransaction() else {
+            // 严禁在并发启动事务碰撞时调用 abortLeaseOnLaunchFailure：可能误释放正在启动或已激活的运行租约
+            if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty {
+                throw LCControlAgent.LCRemoteCommandError(
+                    code: "launch_uncertain",
+                    processRunning: true,
+                    message: "Another launch transaction is already in flight; existing lease preserved"
+                )
+            }
             return
         }
-        
+        var shouldClearRunningState = true
+        await MainActor.run {
+            isAppRunning = true
+        }
+        defer {
+            endLaunchTransaction()
+            if shouldClearRunningState {
+                Task { @MainActor in
+                    self.isAppRunning = false
+                }
+            }
+        }
+
         if uiContainers.isEmpty {
             let newName = NSUUID().uuidString
             let newContainer = LCContainer(folderName: newName, name: newName, isShared: uiIsShared)
+            let descriptors = await MainActor.run { LCMaterialService.shared.collectAllKnownDescriptors() }
+            let allocatedGroup = LCKeychainStore.shared.allocateUniqueGroupId(knownDescriptors: descriptors) ?? 0
             uiContainers.append(newContainer)
             if uiSelectedContainer == nil {
                 uiSelectedContainer = newContainer;
             }
             appInfo.containers = uiContainers;
-            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: Int.random(in: 0..<SharedModel.keychainAccessGroupCount))
+            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: allocatedGroup)
             appInfo.dataUUID = newName
             uiDefaultDataFolder = newName
         }
+
+        // Pin target container locally at launch start so concurrent UI/sync mutations cannot swap it mid-flight.
+        let targetContainer: LCContainer?
         if let containerFolderName {
-            uiSelectedContainer = uiContainers.first { $0.folderName == containerFolderName } ?? uiSelectedContainer
+            guard let matched = uiContainers.first(where: { $0.folderName == containerFolderName }) else {
+                if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty {
+                    await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: containerFolderName, leaseId: preAcquiredLeaseId)
+                }
+                throw LCMaterialError.containerNotFound(containerFolderName)
+            }
+            await MainActor.run {
+                self.uiSelectedContainer = matched
+            }
+            targetContainer = matched
+        } else {
+            targetContainer = uiSelectedContainer
         }
-        let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
-        
+
+        let currentDataFolder = targetContainer?.folderName
+        let isManagedByControl = LCControlBindingStore.shared.isManagedContainer(currentDataFolder)
+
         let classicMode = appInfo.defaultClassicMode
-        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
-        
+        let multitask = isManagedByControl ? true : (classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false)
+
         if MultitaskManager.isMultitasking() || multitask,
            let currentDataFolder {
             if await bringExistingMultitaskWindowIfNeeded(dataUUID: currentDataFolder, urlScheme: urlStr) {
+                // 已有运行中的游戏窗口切回前台：严禁释放正在使用的运行租约！
+                await MainActor.run { self.isAppRunning = false }
+                shouldClearRunningState = false
                 return
             }
-            
         }
-        
-        // this is rerouted to bringing app to front, so not needed here?
-//        if(MultitaskManager.isUsing(container: uiSelectedContainer!.folderName)) {
-//            throw "lc.container.inUse".loc + "\n MultiTask"
-//        }
+
+        // Fail-Closed Control Center mutual-exclusion lease gate for managed containers
+        var acquiredControlLeaseId: String? = nil
+        if isManagedByControl, let currentDataFolder {
+            if LCUtils.liveProcessBundleIdentifier() == nil {
+                if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty {
+                    await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: preAcquiredLeaseId)
+                }
+                throw "lc.control.error.liveProcessRequired".loc
+            }
+            acquiredControlLeaseId = try await LCControlAgent.shared.acquireLeaseBeforeLaunch(
+                containerUUID: currentDataFolder,
+                preAcquiredLeaseId: preAcquiredLeaseId
+            )
+            UserDefaults.standard.set(true, forKey: "LCTransientLaunchMaximized")
+        } else if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty, let currentDataFolder {
+            await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: preAcquiredLeaseId)
+        }
         
         // if the selected container is in use (either other lc or multitask), open the host lc associated with it
         if
-            let fn = uiSelectedContainer?.folderName,
+            let fn = currentDataFolder,
             var runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: fn)
         {
             runningLC = (runningLC as NSString).deletingPathExtension
@@ -276,7 +354,12 @@ class LCAppModel: ObservableObject, Hashable {
                 ]
             }
             if await UIApplication.shared.canOpenURL(openURLComp.url!) {
+                if isManagedByControl {
+                    await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: fn, leaseId: acquiredControlLeaseId)
+                }
                 await UIApplication.shared.open(openURLComp.url!)
+                await MainActor.run { self.isAppRunning = false }
+                shouldClearRunningState = false
                 return
             }
         }
@@ -292,7 +375,7 @@ class LCAppModel: ObservableObject, Hashable {
                 if let freeScheme {
                     LCUtils.appGroupUserDefault.set(freeScheme, forKey: "LCLaunchExtensionScheme")
                     LCUtils.appGroupUserDefault.set(self.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
-                    LCUtils.appGroupUserDefault.set(uiSelectedContainer?.folderName, forKey: "LCLaunchExtensionContainerName")
+                    LCUtils.appGroupUserDefault.set(currentDataFolder, forKey: "LCLaunchExtensionContainerName")
                     if let urlStr {
                         LCUtils.appGroupUserDefault.set(urlStr, forKey: "LCLaunchExtensionLaunchURL")
                     }
@@ -304,7 +387,7 @@ class LCAppModel: ObservableObject, Hashable {
                     if let bundlePath = self.appInfo.relativeBundlePath {
                         queryItems.append(URLQueryItem(name: "bundle-name", value: bundlePath))
                     }
-                    if let folderName = uiSelectedContainer?.folderName {
+                    if let folderName = currentDataFolder {
                         queryItems.append(URLQueryItem(name: "container-folder-name", value: folderName))
                     }
                     
@@ -315,81 +398,87 @@ class LCAppModel: ObservableObject, Hashable {
                     } else {
                         throw "Unable to build URL from launchURLComp???"
                     }
+                    await MainActor.run { self.isAppRunning = false }
+                    shouldClearRunningState = false
                     return
                 }
             }
             
             guard let ans = await delegate?.showRunWhenMultitaskAlert(), ans else {
+                if isManagedByControl, let currentDataFolder {
+                    await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: acquiredControlLeaseId)
+                }
+                await MainActor.run { self.isAppRunning = false }
+                shouldClearRunningState = false
                 return
             }
         }
         
-        await MainActor.run {
-            isAppRunning = true
-        }
-        defer {
-            Task { await MainActor.run {
-                isAppRunning = false
-            }}
-        }
-        try await signApp(force: false)
+        do {
+            try await signApp(force: false)
         
-        if let bundleIdOverride {
-            UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
-        } else {
-            UserDefaults.standard.set(self.appInfo.relativeBundlePath, forKey: "selected")
-        }
-        if let urlStr {
-            UserDefaults.standard.setValue(urlStr, forKey: "launchAppUrlScheme")
-        }
-        UserDefaults.standard.set(uiSelectedContainer?.folderName, forKey: "selectedContainer")
+            if let bundleIdOverride {
+                UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
+            } else {
+                UserDefaults.standard.set(self.appInfo.relativeBundlePath, forKey: "selected")
+            }
+            if let urlStr {
+                UserDefaults.standard.setValue(urlStr, forKey: "launchAppUrlScheme")
+            }
+            UserDefaults.standard.set(currentDataFolder, forKey: "selectedContainer")
         
-        var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit
-        if let forceJIT {
-            jitNeeded = forceJIT
-        }
+            var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit
+            if let forceJIT {
+                jitNeeded = forceJIT
+            }
 #if targetEnvironment(simulator)
-        jitNeeded = false
+            jitNeeded = false
 #endif
-        if jitNeeded {
-            if multitask, #available(iOS 17.4, *) {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    LCUtils.launchMultitaskGuestApp(appInfo.displayName()) { pidNumber, error in
-                        if let error {
-                            continuation.resume(throwing: error)
-                            return
-                        }
-                        guard let pidNumber = pidNumber else {
-                            continuation.resume(throwing: "Failed to obtain PID from LiveProcess")
-                            return
-                        }
-                        Task {
-                            if let scriptData = self.jitLaunchScriptJs, !scriptData.isEmpty {
-                                await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: scriptData, appName: self.appInfo.displayName())
-                            } else {
-                                await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: nil, appName: self.appInfo.displayName())
+            if jitNeeded {
+                if multitask, #available(iOS 17.4, *) {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        LCUtils.launchMultitaskGuestApp(appInfo.displayName()) { pidNumber, error in
+                            if let error {
+                                continuation.resume(throwing: error)
+                                return
                             }
-                            continuation.resume()
+                            guard let pidNumber = pidNumber else {
+                                continuation.resume(throwing: "Failed to obtain PID from LiveProcess")
+                                return
+                            }
+                            Task {
+                                if let scriptData = self.jitLaunchScriptJs, !scriptData.isEmpty {
+                                    await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: scriptData, appName: self.appInfo.displayName())
+                                } else {
+                                    await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: nil, appName: self.appInfo.displayName())
+                                }
+                                continuation.resume()
+                            }
                         }
                     }
-                }
-            } else {
-                // Non-multitask JIT flow remains unchanged
-                if let scriptData = jitLaunchScriptJs, !scriptData.isEmpty {
-                    await delegate?.jitLaunch(withScript: scriptData, appName: self.appInfo.displayName(), classicMode: classicMode)
                 } else {
-                    await delegate?.jitLaunch(appName: self.appInfo.displayName(), classicMode: classicMode)
+                    // Non-multitask JIT flow remains unchanged
+                    if let scriptData = jitLaunchScriptJs, !scriptData.isEmpty {
+                        await delegate?.jitLaunch(withScript: scriptData, appName: self.appInfo.displayName(), classicMode: classicMode)
+                    } else {
+                        await delegate?.jitLaunch(appName: self.appInfo.displayName(), classicMode: classicMode)
+                    }
                 }
+            } else if multitask, #available(iOS 16.0, *) {
+                try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+            } else {
+                if #available(iOS 26.0, *), FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {
+                    let fileContents = "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE".data(using: .utf8)
+                    let fileURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("preloadLibraries.txt")
+                    try fileContents?.write(to: fileURL)
+                }
+                LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
             }
-        } else if multitask, #available(iOS 16.0, *) {
-            try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
-        } else {
-            if #available(iOS 26.0, *), FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {
-                let fileContents = "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE".data(using: .utf8)
-                let fileURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("preloadLibraries.txt")
-                try fileContents?.write(to: fileURL)
+        } catch {
+            if isManagedByControl, let currentDataFolder {
+                await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: acquiredControlLeaseId)
             }
-            LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
+            throw error
         }
         
         // Record the launch time
@@ -398,6 +487,7 @@ class LCAppModel: ObservableObject, Hashable {
         await MainActor.run {
             isAppRunning = false
         }
+        shouldClearRunningState = false
     }
     
     func forceResign() async throws {

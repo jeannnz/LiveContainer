@@ -77,6 +77,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     
     @EnvironmentObject private var sharedModel : SharedModel
     @EnvironmentObject private var sharedAppSortManager : LCAppSortManager
+    @ObservedObject private var wosNewAccountManager = LCWOSNewAccountManager.shared
+    @Environment(\.scenePhase) private var scenePhase
     
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
@@ -133,7 +135,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 
                 LazyVStack {
                     ForEach(filteredApps, id: \.self) { app in
-                        LCAppBanner(appModel: app, delegate: self)
+                        appRowView(for: app)
                     }
                     .transition(.scale)
                 }
@@ -151,7 +153,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                 }
                                 
                                 ForEach(filteredHiddenApps, id: \.self) { app in
-                                    LCAppBanner(appModel: app, delegate: self)
+                                    appRowView(for: app)
                                 }
                                 .transition(.scale)
                                 
@@ -174,7 +176,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                             }
                             ForEach(filteredHiddenApps, id: \.self) { app in
                                 if sharedModel.isHiddenAppUnlocked {
-                                    LCAppBanner(appModel: app, delegate: self)
+                                    appRowView(for: app)
                                 } else {
                                     LCAppSkeletonBanner()
                                 }
@@ -295,6 +297,26 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         } message: {
             Text(errorInfo)
         }
+        .alert("lc.common.error".loc, isPresented: Binding<Bool>(
+            get: { wosNewAccountManager.errorMessage != nil },
+            set: { if !$0 { wosNewAccountManager.errorMessage = nil } }
+        )) {
+            Button("lc.common.ok".loc, role: .cancel) {
+                wosNewAccountManager.errorMessage = nil
+            }
+        } message: {
+            Text(wosNewAccountManager.errorMessage ?? "")
+        }
+        .alert("lc.common.success".loc, isPresented: Binding<Bool>(
+            get: { wosNewAccountManager.successMessage != nil },
+            set: { if !$0 { wosNewAccountManager.successMessage = nil } }
+        )) {
+            Button("lc.common.ok".loc, role: .cancel) {
+                wosNewAccountManager.successMessage = nil
+            }
+        } message: {
+            Text(wosNewAccountManager.successMessage ?? "")
+        }
         .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
             Task { await startInstallApp(fileUrls[0]) }
         }, onDismiss: {
@@ -396,6 +418,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             LCCustomSortView()
         }
         .onAppear() {
+            syncWOSNewAccountSession()
             if !isViewAppeared {
                 if let webpageUrlStr = UserDefaults.standard.string(forKey: "webPageToOpen") {
                     Task { await openWebView(urlString: webpageUrlStr) }
@@ -406,6 +429,17 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 sharedModel.deepLink = nil
                 handleURL(url: link)
                 isViewAppeared = true
+            }
+        }
+        .onChange(of: sharedModel.apps) { _ in
+            syncWOSNewAccountSession()
+        }
+        .onChange(of: sharedModel.hiddenApps) { _ in
+            syncWOSNewAccountSession()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                syncWOSNewAccountSession()
             }
         }
         .onChange(of: sharedModel.deepLink) { link in
@@ -484,6 +518,38 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         await openWebView(urlString: urlToOpen)
         
     }
+    @ViewBuilder
+    private func appRowView(for app: LCAppModel) -> some View {
+        if app.bundleIdentifier == LCWOSNewAccountManager.wosBundleIdentifier && sharedModel.multiLCStatus != 2 {
+            let hasActiveSession = wosNewAccountManager.activeSession != nil
+            VStack(spacing: 8) {
+                LCAppBanner(
+                    appModel: app,
+                    delegate: self,
+                    runButtonTitleOverride: "lc.appBanner.createNewAccount".loc,
+                    isRunButtonHidden: hasActiveSession,
+                    isRunButtonBusy: wosNewAccountManager.isPreparing,
+                    customRunAction: {
+                        Task { await wosNewAccountManager.startCreateNewAccount(for: app) }
+                    }
+                )
+                if hasActiveSession {
+                    LCWOSNewAccountPanelView(appModel: app, manager: wosNewAccountManager)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .animation(.easeInOut(duration: 0.22), value: hasActiveSession)
+        } else {
+            LCAppBanner(appModel: app, delegate: self)
+        }
+    }
+
+    private func syncWOSNewAccountSession() {
+        let wosApp = (sharedModel.apps + sharedModel.hiddenApps)
+            .first(where: { $0.bundleIdentifier == LCWOSNewAccountManager.wosBundleIdentifier })
+        wosNewAccountManager.restoreOrDetectSession(for: wosApp)
+    }
+
     func onAppear() {
         for app in sharedModel.apps {
             app.delegate = self

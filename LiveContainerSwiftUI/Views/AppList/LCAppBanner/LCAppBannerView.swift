@@ -24,6 +24,9 @@ final class LCAppBannerRootView: UIView {
     private let nameSpacer = UIView()
     private let nameStack = UIStackView()
     private let detailStack = UIStackView()
+    private var runControlWidthConstraint: NSLayoutConstraint?
+    private var detailTrailingToRunControlConstraint: NSLayoutConstraint?
+    private var detailTrailingToEdgeConstraint: NSLayoutConstraint?
 
     override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: Self.bannerHeight)
@@ -95,6 +98,14 @@ final class LCAppBannerRootView: UIView {
         addSubview(detailStack)
         addSubview(runControl)
 
+        let detailToRun = detailStack.trailingAnchor.constraint(lessThanOrEqualTo: runControl.leadingAnchor, constant: -10)
+        let detailToEdge = detailStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14)
+        detailToEdge.isActive = false
+        let runWidth = runControl.widthAnchor.constraint(equalToConstant: 70)
+        self.detailTrailingToRunControlConstraint = detailToRun
+        self.detailTrailingToEdgeConstraint = detailToEdge
+        self.runControlWidthConstraint = runWidth
+
         NSLayoutConstraint.activate([
             visualBackgroundView.leadingAnchor.constraint(equalTo: leadingAnchor),
             visualBackgroundView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -107,12 +118,12 @@ final class LCAppBannerRootView: UIView {
             iconImageView.heightAnchor.constraint(equalToConstant: 60),
 
             detailStack.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 10),
-            detailStack.trailingAnchor.constraint(lessThanOrEqualTo: runControl.leadingAnchor, constant: -10),
+            detailToRun,
             detailStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             runControl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             runControl.centerYAnchor.constraint(equalTo: centerYAnchor),
-            runControl.widthAnchor.constraint(equalToConstant: 70),
+            runWidth,
             runControl.heightAnchor.constraint(equalToConstant: 32)
         ])
     }
@@ -129,7 +140,10 @@ final class LCAppBannerRootView: UIView {
         appInfo: LCAppInfo,
         dynamicColors: Bool,
         darkModeIcon: Bool,
-        traitCollection: UITraitCollection
+        traitCollection: UITraitCollection,
+        runButtonTitle: String? = nil,
+        isRunButtonHidden: Bool = false,
+        isRunButtonBusy: Bool = false
     ) {
         let icon = appInfo.iconIsDarkIcon(darkModeIcon) ?? UIImage()
         let mainColor = Self.extractMainHueColor(appInfo: appInfo, icon: icon, darkModeIcon: darkModeIcon)
@@ -144,8 +158,14 @@ final class LCAppBannerRootView: UIView {
         remarkLabel.text = model.uiRemark
         remarkLabel.textColor = textColor.withAlphaComponent(0.8)
         remarkLabel.isHidden = model.uiRemark.isEmpty
-        containerLabel.text = model.uiSelectedContainer?.name ?? "lc.appBanner.noDataFolder".loc
-        containerLabel.textColor = textColor
+        let baseContainerName = model.uiSelectedContainer?.name ?? "lc.appBanner.noDataFolder".loc
+        if let bound = LCControlBindingStore.shared.binding(for: model.uiSelectedContainer?.folderName) {
+            containerLabel.text = "\(baseContainerName) · [\(bound.accountId): \(bound.statusBadgeText)]"
+            containerLabel.textColor = bound.blockLaunch ? .systemOrange : textColor
+        } else {
+            containerLabel.text = baseContainerName
+            containerLabel.textColor = textColor
+        }
 
         sharedBadge.isHidden = !model.uiIsShared
         sharedBadge.backgroundColor = UIColor(named: "BadgeColor") ?? .systemOrange
@@ -159,11 +179,17 @@ final class LCAppBannerRootView: UIView {
         visualBackgroundView.backgroundColor = dynamicColors
             ? mainColor.withAlphaComponent(0.5)
             : (UIColor(named: "AppBannerBG") ?? .secondarySystemBackground)
+        runControl.isHidden = isRunButtonHidden
+        detailTrailingToRunControlConstraint?.isActive = !isRunButtonHidden
+        detailTrailingToEdgeConstraint?.isActive = isRunButtonHidden
+        runControlWidthConstraint?.constant = (runButtonTitle != nil) ? 96 : 70
         runControl.update(
             color: accentColor,
             isSigning: model.isSigningInProgress,
             progress: model.signProgress,
-            isEnabled: !model.isAppRunning
+            isEnabled: !model.isAppRunning && !isRunButtonBusy,
+            title: runButtonTitle,
+            isBusy: isRunButtonBusy
         )
 
         var accessibilityParts = [model.displayName, "\(model.version) - \(model.bundleIdentifier)"]
@@ -386,17 +412,31 @@ final class LCAppBannerRunControl: UIControl {
         bounds.insetBy(dx: -4, dy: -6).contains(point)
     }
 
-    func update(color: UIColor, isSigning: Bool, progress: Double, isEnabled: Bool) {
+    func update(
+        color: UIColor,
+        isSigning: Bool,
+        progress: Double,
+        isEnabled: Bool,
+        title: String? = nil,
+        isBusy: Bool = false
+    ) {
         self.progress = min(max(progress, 0), 1)
         self.isEnabled = isEnabled
 
+        let effectiveTitle = title ?? "lc.appBanner.run".loc
+        titleLabel.text = effectiveTitle
+        accessibilityLabel = effectiveTitle
+
+        let showSpinner = isSigning || isBusy
         baseLayer.backgroundColor = color.withAlphaComponent(isSigning ? 0.2 : 1).cgColor
         progressCircleLayer.backgroundColor = color.cgColor
         progressCircleLayer.isHidden = !isSigning
-        titleLabel.isHidden = isSigning
-        if isSigning {
+        titleLabel.isHidden = showSpinner
+        if showSpinner {
             activityIndicator.startAnimating()
-            accessibilityValue = NumberFormatter.localizedString(from: NSNumber(value: self.progress), number: .percent)
+            accessibilityValue = isSigning
+                ? NumberFormatter.localizedString(from: NSNumber(value: self.progress), number: .percent)
+                : nil
         } else {
             activityIndicator.stopAnimating()
             accessibilityValue = nil

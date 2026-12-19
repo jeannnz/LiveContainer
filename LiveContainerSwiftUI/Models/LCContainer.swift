@@ -132,7 +132,15 @@ class LCContainer : ObservableObject, Hashable {
     }
     
     func makeLCContainerInfoPlist(appIdentifier : String, keychainGroupId : Int) {
-        infoDict = [
+        do {
+            try saveLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: keychainGroupId)
+        } catch {
+            NSLog("[LC] Failed to write LCContainerInfo.plist for %@: %@", folderName, error.localizedDescription)
+        }
+    }
+
+    func saveLCContainerInfoPlist(appIdentifier : String, keychainGroupId : Int) throws {
+        var nextDict: [String: Any] = [
             "appIdentifier" : appIdentifier,
             "name" : name,
             "keychainGroupId" : keychainGroupId,
@@ -140,20 +148,17 @@ class LCContainer : ObservableObject, Hashable {
             "spoofIdentifierForVendor": spoofIdentifierForVendor
         ]
         if let spoofedIdentifier {
-            infoDict!["spoofedIdentifierForVendor"] = spoofedIdentifier
+            nextDict["spoofedIdentifierForVendor"] = spoofedIdentifier
         }
-        
-        do {
-            let fm = FileManager.default
-            if(!fm.fileExists(atPath: infoDictUrl.deletingLastPathComponent().path)) {
-                try fm.createDirectory(at: infoDictUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
-            }
-            
-            let plistData = try PropertyListSerialization.data(fromPropertyList: infoDict as Any, format: .binary, options: 0)
-            try plistData.write(to: infoDictUrl)
-        } catch {
-            
+
+        let fm = FileManager.default
+        if(!fm.fileExists(atPath: infoDictUrl.deletingLastPathComponent().path)) {
+            try fm.createDirectory(at: infoDictUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
+
+        let plistData = try PropertyListSerialization.data(fromPropertyList: nextDict, format: .binary, options: 0)
+        try plistData.write(to: infoDictUrl, options: .atomic)
+        infoDict = nextDict
     }
     
     func reloadInfoPlist() {

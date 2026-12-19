@@ -190,6 +190,16 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
             [lcUserDefaults setObject:openUrl forKey:@"launchAppUrlScheme"];
         }
         
+        // Managed containers bound to Control Center must launch via LiveContainerSwiftUI's Fail-Closed multitask gate
+        NSString *resolvedFolder = containerFolderName ?: [self findDefaultContainerWithBundleId:launchBundleId];
+        if (resolvedFolder && [self isManagedControlContainer:resolvedFolder]) {
+            [lcUserDefaults setObject:launchBundleId forKey:@"LCPendingManagedLaunchBundle"];
+            [lcUserDefaults setObject:resolvedFolder forKey:@"LCPendingManagedLaunchContainer"];
+            [lcUserDefaults removeObjectForKey:@"selected"];
+            [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+            return NO;
+        }
+
         // Attempt to restart LiveContainer with the selected guest app
         [lcUserDefaults setObject:launchBundleId forKey:@"selected"];
         [lcUserDefaults setObject:containerFolderName forKey:@"selectedContainer"];
@@ -430,5 +440,52 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     }
 
     return result;
+}
+
++ (BOOL)isManagedControlContainer:(NSString*)folderName {
+    if (!folderName || folderName.length == 0) {
+        return NO;
+    }
+    NSUserDefaults *sharedDefaults = NSUserDefaults.lcSharedDefaults;
+    NSArray *managedIndex = [sharedDefaults arrayForKey:@"LCManagedContainerIndex"];
+    BOOL hasManagedFlag = [sharedDefaults boolForKey:@"LCHasManagedControlBindings"];
+    BOOL controlEnabled = [sharedDefaults boolForKey:@"LCControlEnabled"];
+
+    NSURL *groupRoot = [self appGroupPath];
+    NSURL *bindingsURL = nil;
+    if (groupRoot) {
+        bindingsURL = [groupRoot URLByAppendingPathComponent:@"LiveContainer/control_bindings.json"];
+    } else {
+        if (hasManagedFlag || controlEnabled || ([managedIndex isKindOfClass:NSArray.class] && [managedIndex containsObject:folderName])) {
+            return YES;
+        }
+        NSURL *docURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
+        bindingsURL = [docURL URLByAppendingPathComponent:@"control_bindings.json"];
+    }
+
+    BOOL fileExists = [NSFileManager.defaultManager fileExistsAtPath:bindingsURL.path];
+    NSError *readError = nil;
+    NSData *data = [NSData dataWithContentsOfURL:bindingsURL options:0 error:&readError];
+    if (!data) {
+        // Fail-Closed: if the file exists (unreadable) or fallback defaults indicate active managed bindings, block direct single-process launch.
+        if (fileExists || hasManagedFlag || ([managedIndex isKindOfClass:NSArray.class] && [managedIndex containsObject:folderName])) {
+            return YES;
+        }
+        return NO;
+    }
+
+    NSError *jsonError = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+    if (jsonError || ![parsed isKindOfClass:NSDictionary.class]) {
+        return YES;
+    }
+    NSDictionary *dict = (NSDictionary *)parsed;
+    if (dict[folderName] != nil) {
+        return YES;
+    }
+    if ([managedIndex isKindOfClass:NSArray.class] && [managedIndex containsObject:folderName]) {
+        return YES;
+    }
+    return NO;
 }
 @end

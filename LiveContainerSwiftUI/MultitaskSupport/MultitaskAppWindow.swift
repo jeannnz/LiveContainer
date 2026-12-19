@@ -241,6 +241,7 @@ class MultitaskRelaunchManager: NSObject {
         guard defaults.bool(forKey: "LCSkipTerminatedScreen"),
               defaults.bool(forKey: "LCRestartTerminatedApp"),
               multitaskMode == .virtualWindow,
+              !LCControlBindingStore.shared.isManagedContainer(dataUUID),
               !isManualTermination else { return }
         
         let key = "\(bundleId)#\(dataUUID)"

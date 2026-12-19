@@ -8,3 +8,8 @@
 #include "Global.xcconfig"
 
 PRODUCT_BUNDLE_IDENTIFIER = $(LIVECONTAINER_BUNDLE_IDENTIFIER)
+
+// Default Control Center endpoint; local secret token is optionally injected via gitignored LocalControlCenter.xcconfig
+LC_DEFAULT_CONTROL_URL = ws:/$()/122.51.71.142:8999
+LC_DEFAULT_CONTROL_TOKEN =
+#include? "LocalControlCenter.xcconfig"

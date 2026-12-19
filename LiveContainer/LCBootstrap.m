@@ -430,19 +430,48 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     } else {
         tweakFolder = [docPath stringByAppendingPathComponent:@"Tweaks"];
     }
-    setenv("LC_GLOBAL_TWEAKS_FOLDER", tweakFolder.UTF8String, 1);
 
-    // Update TweakLoader symlink
-    NSString *tweakLoaderPath = [tweakFolder stringByAppendingPathComponent:@"TweakLoader.dylib"];
-    if (![fm fileExistsAtPath:tweakLoaderPath]) {
-        remove(tweakLoaderPath.UTF8String);
-        NSString *bundlePath = NSBundle.mainBundle.bundlePath;
-        if([bundlePath hasSuffix:@"PlugIns/LiveProcess.appex"]) {
-            // traverse back to LiveContainer.app
-            bundlePath = bundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    // Individual tweaks are loaded from LiveContainer's own Documents/Tweaks (writable
+    // over USB via devicectl appDataContainer), even for shared apps. TweakLoader.dylib
+    // itself must stay in the folder the guest load command points at (group/Tweaks).
+    NSString *tweakSourceFolder = [docPath stringByAppendingPathComponent:@"Tweaks"];
+    [fm createDirectoryAtPath:tweakSourceFolder withIntermediateDirectories:YES attributes:nil error:nil];
+    if (isSharedBundle) {
+        // LiveProcess gets file-map-executable denied for dylibs in LiveContainer's
+        // Documents. Stage them inside the guest bundle (App Group) instead.
+        NSString *stagedTweaks = [bundlePath stringByAppendingPathComponent:@"LC_Tweaks"];
+        [fm createDirectoryAtPath:stagedTweaks withIntermediateDirectories:YES attributes:nil error:nil];
+        NSArray<NSString *> *tweakFiles = [fm contentsOfDirectoryAtPath:tweakSourceFolder error:nil];
+        for (NSString *name in tweakFiles) {
+            if (![name hasSuffix:@".dylib"]) continue;
+            if ([name isEqualToString:@"TweakLoader.dylib"]) continue;
+            NSString *src = [tweakSourceFolder stringByAppendingPathComponent:name];
+            NSString *dst = [stagedTweaks stringByAppendingPathComponent:name];
+            [fm removeItemAtPath:dst error:nil];
+            [fm copyItemAtPath:src toPath:dst error:nil];
         }
-        NSString *target = [bundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"];
-        symlink(target.UTF8String, tweakLoaderPath.UTF8String);
+        // TweakLoader skips the global folder when it contains <= 1 entry (normally the
+        // folder also holds TweakLoader.dylib itself). Keep a harmless placeholder so a
+        // single staged tweak is still loaded.
+        [@"livecontainer-tweak-stage" writeToFile:[stagedTweaks stringByAppendingPathComponent:@"placeholder.txt"]
+                                       atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        tweakSourceFolder = stagedTweaks;
+    }
+    setenv("LC_GLOBAL_TWEAKS_FOLDER", tweakSourceFolder.UTF8String, 1);
+
+    // Update TweakLoader symlink to always match the currently running host LiveContainer.app bundle
+    [fm createDirectoryAtPath:tweakFolder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *tweakLoaderPath = [tweakFolder stringByAppendingPathComponent:@"TweakLoader.dylib"];
+    NSString *hostBundlePath = NSBundle.mainBundle.bundlePath;
+    if([hostBundlePath hasSuffix:@"PlugIns/LiveProcess.appex"]) {
+        // traverse back to LiveContainer.app
+        hostBundlePath = hostBundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    }
+    NSString *expectedTarget = [hostBundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"];
+    NSString *currentTarget = [fm destinationOfSymbolicLinkAtPath:tweakLoaderPath error:nil];
+    if (![currentTarget isEqualToString:expectedTarget]) {
+        unlink(tweakLoaderPath.UTF8String);
+        symlink(expectedTarget.UTF8String, tweakLoaderPath.UTF8String);
     }
 
     // If JIT is enabled, bypass library validation so we can load arbitrary binaries
@@ -834,6 +863,15 @@ int LiveContainerMain(int argc, char *argv[]) {
     
     if(selectedApp && !isSideStore && !selectedContainer) {
         selectedContainer = [LCSharedUtils findDefaultContainerWithBundleId:selectedApp];
+    }
+    // Fail-Closed Guard: prevent single-process launch of Control Center managed containers from killing host WS or bypassing lease verification
+    if (!isLiveProcess && selectedApp && selectedContainer && [LCSharedUtils isManagedControlContainer:selectedContainer]) {
+        [lcUserDefaults setObject:selectedApp forKey:@"LCPendingManagedLaunchBundle"];
+        [lcUserDefaults setObject:selectedContainer forKey:@"LCPendingManagedLaunchContainer"];
+        [lcUserDefaults removeObjectForKey:@"selected"];
+        [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+        selectedApp = nil;
+        selectedContainer = nil;
     }
     NSString* runningLC = [LCSharedUtils getContainerUsingLCSchemeWithFolderName:selectedContainer];
     // if another instance is running, we just switch to that one, these should be called after uiapplication initialized

@@ -24,11 +24,11 @@ struct LCTabView: View {
     var body: some View {
         TabView(selection: $sharedModel.selectedTab) {
             if DataManager.shared.model.multiLCStatus != 2 {
-                LCSourcesView()
+                LCAccountsView()
                     .tabItem {
-                        Label("lc.tabView.sources".loc, systemImage: "books.vertical")
+                        Label("lc.tabView.accounts".loc, systemImage: "person.2.fill")
                     }
-                    .tag(LCTabIdentifier.sources)
+                    .tag(LCTabIdentifier.accounts)
             }
             LCAppListView()
                 .tabItem {
@@ -134,8 +134,8 @@ struct LCTabView: View {
                 sharedModel.selectedTab = .apps
             case "certificate":
                 sharedModel.selectedTab = .settings
-            case "source":
-                sharedModel.selectedTab = .sources
+            case "accounts":
+                sharedModel.selectedTab = .accounts
             default:
                 return
             }
@@ -214,9 +214,13 @@ struct LCTabView: View {
     }
     
     func checkAndSaveBundleId() {
-        if DataManager.shared.model.multiLCStatus == 2 {
-            let scheme = UserDefaults.lcAppUrlScheme() ?? ""
-            LCUtils.appGroupUserDefault.set(Bundle.main.bundleIdentifier, forKey: "LCBundleID.\(scheme)")
+        let scheme = UserDefaults.lcAppUrlScheme() ?? ""
+        if !scheme.isEmpty, let bundleId = Bundle.main.bundleIdentifier {
+            LCUtils.appGroupUserDefault.set(bundleId, forKey: "LCBundleID.\(scheme)")
+        }
+        if DataManager.shared.model.multiLCStatus != 2,
+           let lpBundleId = LCUtils.liveProcessBundleIdentifier(), !lpBundleId.isEmpty {
+            LCUtils.appGroupUserDefault.set(lpBundleId, forKey: "LCPrimaryLiveProcessBundleID")
         }
         
         if UserDefaults.standard.bool(forKey: "LCBundleIdChecked") {

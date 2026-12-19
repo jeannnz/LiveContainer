@@ -45,14 +45,45 @@
     if(liveProcessBundle) {
         return liveProcessBundle.bundleIdentifier;
     }
-    
-    // in LC2, attempt to guess LC1's LiveProcess extension
-    NSString *bundleID = [[@"com.kdt.livecontainer" stringByAppendingPathExtension:LCSharedUtils.teamIdentifier]
-                          stringByAppendingPathExtension:@"LiveProcess"];
-    if([NSExtension extensionWithIdentifier:bundleID error:nil]) {
-        return bundleID;
+
+    NSUserDefaults *sharedDefaults = NSUserDefaults.lcSharedDefaults;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+
+    NSString *explicitPrimaryLP = NSBundle.mainBundle.infoDictionary[@"PrimaryLiveContainerLiveProcessBundleId"];
+    if ([explicitPrimaryLP isKindOfClass:NSString.class] && explicitPrimaryLP.length > 0) {
+        [candidates addObject:explicitPrimaryLP];
     }
-    
+    NSString *cachedPrimaryLP = [sharedDefaults stringForKey:@"LCPrimaryLiveProcessBundleID"];
+    if (cachedPrimaryLP.length > 0) {
+        [candidates addObject:cachedPrimaryLP];
+    }
+
+    NSString *teamId = LCSharedUtils.teamIdentifier;
+    NSMutableArray<NSString *> *hostPrefixes = [NSMutableArray array];
+    NSString *infoHostBundle = NSBundle.mainBundle.infoDictionary[@"PrimaryLiveContainerBundleId"];
+    if ([infoHostBundle isKindOfClass:NSString.class] && infoHostBundle.length > 0) {
+        [hostPrefixes addObject:infoHostBundle];
+    }
+    NSString *cachedHostBundle = [sharedDefaults stringForKey:@"LCBundleID.livecontainer"];
+    if (cachedHostBundle.length > 0) {
+        [hostPrefixes addObject:cachedHostBundle];
+    }
+    [hostPrefixes addObject:@"com.godot.livecontainer"];
+    [hostPrefixes addObject:@"com.kdt.livecontainer"];
+
+    for (NSString *prefix in hostPrefixes) {
+        [candidates addObject:[prefix stringByAppendingPathExtension:@"LiveProcess"]];
+        if (teamId.length > 0) {
+            [candidates addObject:[[prefix stringByAppendingPathExtension:teamId] stringByAppendingPathExtension:@"LiveProcess"]];
+        }
+    }
+
+    for (NSString *bundleID in candidates) {
+        if ([NSExtension extensionWithIdentifier:bundleID error:nil]) {
+            return bundleID;
+        }
+    }
+
     return nil;
 }
 
@@ -202,7 +233,12 @@
 }
 
 + (void)changeMainExecutableTo:(NSString *)exec error:(NSError **)error {
-    NSURL *infoPath = [LCSharedUtils.appGroupPath URLByAppendingPathComponent:@"Apps/com.kdt.livecontainer/App.app/Info.plist"];
+    NSString *hostBundleId = NSBundle.mainBundle.bundleIdentifier;
+    if (hostBundleId.length == 0) {
+        hostBundleId = [NSUserDefaults.lcSharedDefaults stringForKey:@"LCBundleID.livecontainer"] ?: @"com.godot.livecontainer";
+    }
+    NSString *relPath = [NSString stringWithFormat:@"Apps/%@/App.app/Info.plist", hostBundleId];
+    NSURL *infoPath = [LCSharedUtils.appGroupPath URLByAppendingPathComponent:relPath];
     NSMutableDictionary *infoDict = [NSMutableDictionary dictionaryWithContentsOfURL:infoPath];
     if (!infoDict) return;
 
@@ -314,6 +350,13 @@
         return nil;
     }
     infoDict[@"PrimaryLiveContainerTeamId"] = teamId;
+    if (NSBundle.mainBundle.bundleIdentifier.length > 0) {
+        infoDict[@"PrimaryLiveContainerBundleId"] = NSBundle.mainBundle.bundleIdentifier;
+    }
+    NSString *lpBundleId = [self liveProcessBundleIdentifier];
+    if (lpBundleId.length > 0) {
+        infoDict[@"PrimaryLiveContainerLiveProcessBundleId"] = lpBundleId;
+    }
     NSArray* appGroupsToFind = @[
         @"group.com.SideStore.SideStore",
         @"group.com.rileytestut.AltStore",

@@ -138,6 +138,7 @@ class AppInfoProvider {
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
+    internal weak var giftRedeemHostingController: UIHostingController<AnyView>?
 
     public struct Constants {
         // MARK: - Layout & Sizing
@@ -245,10 +246,93 @@ class AppInfoProvider {
         return max(Constants.minCollapsedButtonSize, min(Constants.maxCollapsedButtonSize, targetSize))
     }
 
+    private func isWOSApp(_ app: DockAppModel) -> Bool {
+        if let bid = app.appInfo?.bundleIdentifier(), bid == LCWOSNewAccountManager.wosBundleIdentifier {
+            return true
+        }
+        if let found = AppInfoProvider.shared.findAppInfo(appName: app.appName, dataUUID: app.appUUID),
+           found.bundleIdentifier() == LCWOSNewAccountManager.wosBundleIdentifier {
+            return true
+        }
+        return false
+    }
+
+    var hasRunningWOSApp: Bool {
+        apps.contains { isWOSApp($0) }
+    }
+
+    func activeWOSContainerUUID() -> String? {
+        let wosUUIDs = Set(apps.filter { isWOSApp($0) }.map { $0.appUUID })
+        guard !wosUUIDs.isEmpty else { return nil }
+
+        // Prefer the topmost visible WOS virtual window in z-order.
+        for subview in windowHostingView.subviews.reversed() where !subview.isHidden {
+            if let decorated = subview._viewDelegate() as? DecoratedAppSceneViewController,
+               let uuid = decorated.appSceneVC.dataUUID,
+               wosUUIDs.contains(uuid) {
+                return uuid
+            }
+        }
+        return apps.reversed().first(where: { isWOSApp($0) })?.appUUID
+    }
+
+    @MainActor
+    func presentWOSGiftRedeemOverlay() {
+        guard let targetUUID = activeWOSContainerUUID() else {
+            NSLog("[WOSGift] present skipped: no active WOS container")
+            return
+        }
+
+        if let existing = giftRedeemHostingController, existing.presentingViewController != nil {
+            NSLog("[WOSGift] refresh existing overlay for container=%@", targetUUID)
+            LCWOSGiftRedeemController.shared.openForContainer(containerUUID: targetUUID, autoStart: true)
+            return
+        }
+
+        let hostWindow = hostingController?.view.window ?? self.keyWindow
+        var topVC = hostWindow?.rootViewController
+        while let presented = topVC?.presentedViewController, !presented.isBeingDismissed {
+            topVC = presented
+        }
+        guard let topVC else {
+            NSLog("[WOSGift] present failed: no rootViewController")
+            return
+        }
+
+        let overlay = LCWOSGiftRedeemOverlayView(onClose: { [weak self] in
+            Task { @MainActor in
+                self?.dismissWOSGiftRedeemOverlay()
+            }
+        })
+        let hc = UIHostingController(rootView: AnyView(overlay))
+        hc.modalPresentationStyle = .pageSheet
+        if let sheet = hc.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+            sheet.preferredCornerRadius = 20
+            sheet.largestUndimmedDetentIdentifier = nil
+        }
+
+        giftRedeemHostingController = hc
+        NSLog("[WOSGift] present overlay for container=%@", targetUUID)
+        topVC.present(hc, animated: true)
+        LCWOSGiftRedeemController.shared.openForContainer(containerUUID: targetUUID, autoStart: true)
+    }
+
+    @MainActor
+    func dismissWOSGiftRedeemOverlay() {
+        guard let hc = giftRedeemHostingController else { return }
+        if hc.presentingViewController != nil {
+            hc.dismiss(animated: true)
+        }
+        giftRedeemHostingController = nil
+    }
+
     private func expandedDockBaseHeight(for width: CGFloat, buttonSize: CGFloat) -> CGFloat {
-        let spacingCount = max(self.apps.count + 1, 0)
+        let actionCount = hasRunningWOSApp ? 3 : 2
+        let spacingCount = max(self.apps.count + actionCount - 1, 0)
         let totalSpacingHeight = CGFloat(spacingCount) * Constants.dockContentSpacing
-        return Constants.dockVerticalPadding + buttonSize * 2 + totalSpacingHeight
+        return Constants.dockVerticalPadding + buttonSize * CGFloat(actionCount) + totalSpacingHeight
     }
 
     private func expandedDockHeight(for width: CGFloat, iconSize: CGFloat) -> CGFloat {
@@ -844,6 +928,15 @@ public struct MultitaskDockSwiftView: View {
                             .onTapGesture {
                                 dockManager.minimizeAllWindows()
                             }
+
+                        if dockManager.hasRunningWOSApp {
+                            GiftRedeemDockButtonView()
+                                .onTapGesture {
+                                    let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
+                                    impactFeedback.impactOccurred()
+                                    dockManager.presentWOSGiftRedeemOverlay()
+                                }
+                        }
                         
                         ForEach(dockManager.apps) { app in
                             AppIconView(app: app)
@@ -1061,6 +1154,51 @@ struct MinimizeAllButtonView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.white.opacity(0.2), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - WOS Gift Code Button View
+@available(iOS 16.0, *)
+struct GiftRedeemDockButtonView: View {
+    @EnvironmentObject var dockManager: MultitaskDockManager
+    @ObservedObject private var redeemController = LCWOSGiftRedeemController.shared
+
+    var body: some View {
+        let iconSide = dockManager.adaptiveIconSize
+        ZStack {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.orange.opacity(0.28))
+                .frame(width: iconSide, height: iconSide)
+
+            Image("GiftCodeIcon")
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSide * 0.72, height: iconSide * 0.72)
+
+            if redeemController.isBusy {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                            .scaleEffect(0.55)
+                            .padding(2)
+                    }
+                }
+                .frame(width: iconSide, height: iconSide)
+            }
+        }
+        .frame(width: iconSide, height: iconSide)
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    redeemController.isBusy ? Color.orange.opacity(0.85) : Color.white.opacity(0.2),
+                    lineWidth: redeemController.isBusy ? 1.5 : 1
+                )
+        )
+        .accessibilityLabel(Text("lc.wos.gift.title".loc))
     }
 }
 

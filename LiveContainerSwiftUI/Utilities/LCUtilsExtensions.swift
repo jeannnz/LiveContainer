@@ -168,16 +168,15 @@ extension LCUtils {
         }
     }
     
-    public static func removeAppKeychain(dataUUID label: String) {
-        [kSecClassGenericPassword, kSecClassInternetPassword, kSecClassCertificate, kSecClassKey, kSecClassIdentity].forEach {
-          let status = SecItemDelete([
-            kSecClass as String: $0,
-            "alis": label,
-          ] as CFDictionary)
-          if status != errSecSuccess && status != errSecItemNotFound {
-              //Error while removing class $0
-              NSLog("[LC] Failed to find keychain items: \(status)")
-          }
+    public static func removeAppKeychain(dataUUID label: String, groupId: Int = -1, isExclusive: Bool = false) {
+        do {
+            _ = try LCKeychainStore.shared.deleteForContainer(
+                groupId: groupId,
+                containerName: label,
+                isExclusive: isExclusive
+            )
+        } catch {
+            NSLog("[LC] Failed to remove keychain items for %@: %@", label, error.localizedDescription)
         }
     }
     

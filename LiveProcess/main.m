@@ -71,12 +71,20 @@ int LiveProcessMain(int argc, char *argv[]) {
     
     bool access = false;
     NSArray* bookmarks = appInfo[@"bookmarks"];
-    NSMutableArray<NSURL *>* bookmarkedUrls = [NSMutableArray array];
+    static NSMutableArray<NSURL *>* bookmarkedUrls = nil;
+    if (!bookmarkedUrls) {
+        bookmarkedUrls = [NSMutableArray array];
+    } else {
+        [bookmarkedUrls removeAllObjects];
+    }
     for(int i = 0; i < bookmarks.count; i++) {
         bool isStale = false;
         NSError* error = nil;
-        bookmarkedUrls[i] = [NSURL URLByResolvingBookmarkData:bookmarks[i] options:0 relativeToURL:nil bookmarkDataIsStale:&isStale error:&error];
-        access = [bookmarkedUrls[i] startAccessingSecurityScopedResource];
+        NSURL *resolved = [NSURL URLByResolvingBookmarkData:bookmarks[i] options:0 relativeToURL:nil bookmarkDataIsStale:&isStale error:&error];
+        if (resolved) {
+            [bookmarkedUrls addObject:resolved];
+            access = [resolved startAccessingSecurityScopedResource] || access;
+        }
     }
     
     if ([appInfo[@"selected"] isEqualToString:@"builtinSideStore"]) {

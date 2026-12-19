@@ -6,6 +6,7 @@
 #import "PiPManager.h"
 #import "VirtualWindowsHostView.h"
 #import "../../LiveContainer/Localization.h"
+#import "../../LiveContainer/LCSharedUtils.h"
 #import "utils.h"
 
 @interface DecoratedAppSceneViewController()
@@ -26,7 +27,13 @@
     
     _dataUUID = dataUUID;
     _scaleRatio = 1.0;
-    _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+    BOOL transientMaximized = [NSUserDefaults.standardUserDefaults boolForKey:@"LCTransientLaunchMaximized"];
+    if (transientMaximized) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCTransientLaunchMaximized"];
+    }
+    _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"]
+        || transientMaximized
+        || [LCSharedUtils isManagedControlContainer:dataUUID];
     _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
     self.title = windowName;
     [self setupDecoratedView];
@@ -243,6 +250,15 @@
     _isAppTerminationRequested = true;
     if([_appSceneVC isAppRunning]) {
         [_appSceneVC terminate];
+    } else {
+        [self appSceneVCAppDidExit:self.appSceneVC];
+    }
+}
+
+- (void)closeWindowWithGraceInterval:(NSTimeInterval)graceSeconds {
+    _isAppTerminationRequested = true;
+    if([_appSceneVC isAppRunning]) {
+        [_appSceneVC terminateWithGraceInterval:graceSeconds];
     } else {
         [self appSceneVCAppDidExit:self.appSceneVC];
     }

@@ -233,9 +233,19 @@ struct LCDataManagementView : View {
         }
         do {
             let fm = FileManager()
+            let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
             for folder in foldersToDelete {
-                try fm.removeItem(at: LCPath.dataPath.appendingPathComponent(folder))
-                LCUtils.removeAppKeychain(dataUUID: folder)
+                let folderURL = LCPath.dataPath.appendingPathComponent(folder)
+                let infoDict = NSDictionary(contentsOf: folderURL.appendingPathComponent("LCContainerInfo.plist")) as? [String: Any]
+                let gid = infoDict?["keychainGroupId"] as? Int ?? -1
+                let isExclusive = LCKeychainStore.shared.isGroupExclusive(
+                    gid,
+                    forContainer: folder,
+                    knownDescriptors: descriptors
+                )
+                try fm.removeItem(at: folderURL)
+                LCUtils.removeAppKeychain(dataUUID: folder, groupId: gid, isExclusive: isExclusive)
+                LCControlBindingStore.shared.emergencyUnbind(containerUUID: folder)
                 sharedModel.appDataFolderNames.removeAll(where: { s in
                     return s == folder
                 })
