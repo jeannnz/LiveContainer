@@ -43,11 +43,22 @@ void hook_FBScene_performUpdateWithoutActivation(FBScene* self, SEL _cmd, void (
         return;
     }
     
+    if (![self.delegate isKindOfClass:PrivClass(_UISceneHostingController)]) {
+        [self hook__performUpdateWithoutActivation:updateBlock];
+        return;
+    }
     _UISceneHostingController *controller = self.delegate;
     _UISceneHostingView *view = controller.sceneView;
+    if (!view) {
+        [self hook__performUpdateWithoutActivation:updateBlock];
+        return;
+    }
     id wrappedBlock = ^(UIMutableApplicationSceneSettings *settings, FBSSceneTransitionContext *context) {
         updateBlock(settings, context);
         CGAffineTransform transform = view.transform;
+        if (transform.a == 0 || transform.d == 0) {
+            return;
+        }
         UIEdgeInsets orig = view.superview.safeAreaInsets;
         if(LCHasRemoteSheetProviderSelector && UIInterfaceOrientationIsLandscape(settings.interfaceOrientation)) {
             // apps with glass has an extra top safe area space, so clear it (will it cause inconsistencies?)
@@ -66,7 +77,7 @@ void hook_FBScene_performUpdateWithoutActivation(FBScene* self, SEL _cmd, void (
 }
 
 void UIKitFixesInit(void) {
-    if (@available(iOS 17.0, *)) {
+    if (@available(iOS 18.0, *)) {
         Class FBSceneClass = PrivClass(FBScene);
         LCHasRemoteSheetProviderSelector = [FBSceneClass instancesRespondToSelector:@selector(ui_viewServiceComponent)];
         class_addMethod(FBSceneClass, @selector(hook__performUpdateWithoutActivation:), (IMP)hook_FBScene_performUpdateWithoutActivation, "v@:@");

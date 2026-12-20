@@ -20,6 +20,8 @@ enum LCControlSceneState: String, Codable {
 struct LCControlBindingRecord: Codable, Equatable {
     var containerUuid: String
     var accountId: String
+    var gameCode: String? = nil
+    var appIdentifier: String? = nil
     var label: String
     var sceneState: String
     var integrationMode: String? = nil
@@ -32,11 +34,21 @@ struct LCControlBindingRecord: Codable, Equatable {
     var blockLaunch: Bool
     var needsSync: Bool? = nil
     var statusBadgeText: String
+
+    var resolvedGameCode: LCManagedGameCode {
+        LCGameRegistry.resolveGameCode(gameCode: gameCode, appIdentifier: appIdentifier)
+    }
+
+    var resolvedBundleIdentifier: String {
+        LCGameRegistry.resolveBundleIdentifier(gameCode: gameCode, appIdentifier: appIdentifier)
+    }
 }
 
 struct LCControlAccountCatalogItem: Codable, Identifiable, Equatable {
     var id: String { accountId }
     var accountId: String
+    var gameCode: String? = nil
+    var appIdentifier: String? = nil
     var label: String
     var fpid: String?
     var uid: Int64?
@@ -85,6 +97,14 @@ struct LCControlAccountCatalogItem: Codable, Identifiable, Equatable {
     var canLaunchNow: Bool
     var canSyncNow: Bool
 
+    var resolvedGameCode: LCManagedGameCode {
+        LCGameRegistry.resolveGameCode(gameCode: gameCode, appIdentifier: appIdentifier)
+    }
+
+    var resolvedBundleIdentifier: String {
+        LCGameRegistry.resolveBundleIdentifier(gameCode: gameCode, appIdentifier: appIdentifier)
+    }
+
     var cooldownDate: Date? {
         Self.parseISO8601(cooldownUntil)
     }
@@ -117,6 +137,7 @@ struct LCControlAccountCatalogItem: Codable, Identifiable, Equatable {
 
 struct LCControlPullSyncPayload: Codable {
     var accountId: String
+    var gameCode: String? = nil
     var label: String
     var backupId: Int64
     var appIdentifier: String
@@ -134,6 +155,7 @@ struct LCControlPendingReleaseItem: Codable, Identifiable {
     var serverEndpointKey: String?
     var containerUuid: String
     var accountId: String
+    var appIdentifier: String? = nil
     var leaseId: String
     var leaseEpoch: Int64?
     var abortedLaunch: Bool
@@ -162,6 +184,7 @@ struct LCControlPendingReleaseItem: Codable, Identifiable {
         serverEndpointKey: String? = nil,
         containerUuid: String,
         accountId: String,
+        appIdentifier: String? = nil,
         leaseId: String,
         leaseEpoch: Int64? = nil,
         abortedLaunch: Bool,
@@ -175,6 +198,7 @@ struct LCControlPendingReleaseItem: Codable, Identifiable {
         self.serverEndpointKey = serverEndpointKey
         self.containerUuid = containerUuid
         self.accountId = accountId
+        self.appIdentifier = appIdentifier
         self.leaseId = leaseId
         self.leaseEpoch = leaseEpoch
         self.abortedLaunch = abortedLaunch
@@ -401,14 +425,29 @@ struct LCLocalGamePrefsProfile: Equatable {
         }?.key
 
         var furnace: Int? = nil
-        if let lv = intVal(dict["Login_BG_Prefab_Furnace_Lv"]), lv > 0 {
-            furnace = lv
-        } else if let bg = strVal(dict["Launch_BG_Prefab_Name"]),
-                  let range = bg.range(of: "CityLv") {
-            let tail = bg[range.upperBound...]
-            let digits = tail.prefix { $0.isNumber }
-            if let lv = Int(digits), lv > 0 {
+        let cityLevelKeys = [
+            "Login_BG_Prefab_Furnace_Lv",
+            "Login_BG_Prefab_Town_Lv",
+            "Login_BG_Prefab_City_Lv",
+            "TownCenter_Lv",
+            "City_Lv",
+        ]
+        for key in cityLevelKeys {
+            if let lv = intVal(dict[key]), lv > 0 {
                 furnace = lv
+                break
+            }
+        }
+        if furnace == nil, let bg = strVal(dict["Launch_BG_Prefab_Name"]) {
+            for marker in ["CityLv", "TownLv", "CastleLv", "FurnaceLv"] {
+                if let range = bg.range(of: marker) {
+                    let tail = bg[range.upperBound...]
+                    let digits = tail.prefix { $0.isNumber }
+                    if let lv = Int(digits), lv > 0 {
+                        furnace = lv
+                        break
+                    }
+                }
             }
         }
 
@@ -448,4 +487,125 @@ struct LCLocalGamePrefsProfile: Equatable {
             roleCreatedAt: roleCreatedDate
         )
     }
+}
+
+struct LCControlKingdomItem: Codable, Identifiable, Equatable {
+    var id: Int { kingdomId }
+    var kingdomId: Int
+    var name: String?
+    var languageId: Int?
+    var languageKey: String?
+    var flagId: Int?
+    var migrantState: Int?
+    var mergedIntoKid: Int?
+    var isNewDiscovered: Bool?
+    var registeredChiefCount: Int?
+
+    var positiveRegisteredChiefCount: Int {
+        max(0, registeredChiefCount ?? 0)
+    }
+
+    private static let allianceLanguageKeyByID: [Int: String] = [
+        2: "en",
+        3: "ru",
+        4: "de",
+        5: "fr",
+        6: "ko",
+        7: "ja",
+        8: "it",
+        9: "zh_tw",
+        10: "pl",
+        11: "pt",
+        13: "id",
+        14: "th",
+        16: "es",
+        17: "tr",
+        19: "arab",
+        21: "zh_cn",
+    ]
+
+    private static let shortBadgeByKey: [String: String] = [
+        "en": "EN",
+        "ru": "RU",
+        "de": "DE",
+        "fr": "FR",
+        "ko": "KO",
+        "ja": "JA",
+        "it": "IT",
+        "pl": "PL",
+        "pt": "PT",
+        "id": "ID",
+        "th": "TH",
+        "es": "ES",
+        "tr": "TR",
+        "arab": "AR",
+    ]
+
+    var resolvedLanguageKey: String {
+        let trimmed = (languageKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        guard let languageId else { return "" }
+        return Self.allianceLanguageKeyByID[languageId] ?? ""
+    }
+
+    var shortLanguageBadge: String? {
+        let key = resolvedLanguageKey
+        if key == "zh_cn" {
+            return "lc.accounts.lang.short.zh_cn".loc
+        }
+        if key == "zh_tw" {
+            return "lc.accounts.lang.short.zh_tw".loc
+        }
+        if let badge = Self.shortBadgeByKey[key] {
+            return badge
+        }
+        if key.isEmpty && languageId == 1 {
+            return "lc.accounts.lang.short.all".loc
+        }
+        return nil
+    }
+
+    var displayLanguageName: String? {
+        let key = resolvedLanguageKey
+        if !key.isEmpty && (key == "zh_cn" || key == "zh_tw" || Self.shortBadgeByKey[key] != nil) {
+            return "lc.accounts.kingdom.lang.\(key)".loc
+        }
+        if key.isEmpty && languageId == 1 {
+            return "lc.accounts.kingdom.lang.all".loc
+        }
+        return nil
+    }
+
+    static func localizedSearchMap() -> [String: (badge: String, display: String)] {
+        var map: [String: (badge: String, display: String)] = [:]
+        map["all"] = (
+            "lc.accounts.lang.short.all".loc.lowercased(),
+            "lc.accounts.kingdom.lang.all".loc.lowercased()
+        )
+        map["zh_cn"] = (
+            "lc.accounts.lang.short.zh_cn".loc.lowercased(),
+            "lc.accounts.kingdom.lang.zh_cn".loc.lowercased()
+        )
+        map["zh_tw"] = (
+            "lc.accounts.lang.short.zh_tw".loc.lowercased(),
+            "lc.accounts.kingdom.lang.zh_tw".loc.lowercased()
+        )
+        for (key, badge) in shortBadgeByKey {
+            map[key] = (
+                badge.lowercased(),
+                "lc.accounts.kingdom.lang.\(key)".loc.lowercased()
+            )
+        }
+        return map
+    }
+}
+
+struct LCControlKingdomCatalogResponse: Codable {
+    var version: String
+    var maxKingdomId: Int
+    var totalCount: Int?
+    var syncedAt: String?
+    var kingdoms: [LCControlKingdomItem]
 }

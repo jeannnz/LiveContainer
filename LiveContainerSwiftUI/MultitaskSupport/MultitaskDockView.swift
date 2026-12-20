@@ -247,11 +247,12 @@ class AppInfoProvider {
     }
 
     private func isWOSApp(_ app: DockAppModel) -> Bool {
-        if let bid = app.appInfo?.bundleIdentifier(), bid == LCWOSNewAccountManager.wosBundleIdentifier {
+        if let bid = app.appInfo?.bundleIdentifier(),
+           LCGameRegistry.profile(forBundleIdentifier: bid)?.supportsGiftRedeem == true {
             return true
         }
         if let found = AppInfoProvider.shared.findAppInfo(appName: app.appName, dataUUID: app.appUUID),
-           found.bundleIdentifier() == LCWOSNewAccountManager.wosBundleIdentifier {
+           LCGameRegistry.profile(forBundleIdentifier: found.bundleIdentifier())?.supportsGiftRedeem == true {
             return true
         }
         return false

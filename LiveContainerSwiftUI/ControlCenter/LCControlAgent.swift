@@ -51,7 +51,17 @@ final class LCControlAgent: ObservableObject {
     @Published private(set) var lastEventLog: String = ""
     @Published private(set) var lastSyncedAt: Date?
     @Published private(set) var accountCatalog: [LCControlAccountCatalogItem] = []
-    @Published private(set) var maxKingdomId: Int = 4905
+    @Published private(set) var maxKingdomId: Int = LCGameRegistry.wos.defaultMaxKingdomId
+    @Published private(set) var kingdomsById: [Int: LCControlKingdomItem] = [:]
+    @Published private(set) var orderedKingdomIds: [Int] = []
+    @Published private(set) var kingdomsVersion: String = ""
+    @Published private(set) var maxKingdomIdByGame: [LCManagedGameCode: Int] = [
+        .wos: LCGameRegistry.wos.defaultMaxKingdomId,
+        .kingshot: LCGameRegistry.kingshot.defaultMaxKingdomId,
+    ]
+    @Published private(set) var kingdomsByGame: [LCManagedGameCode: [Int: LCControlKingdomItem]] = [:]
+    @Published private(set) var orderedKingdomIdsByGame: [LCManagedGameCode: [Int]] = [:]
+    @Published private(set) var kingdomsVersionByGame: [LCManagedGameCode: String] = [:]
     @Published private(set) var currentDeviceId: String = ""
     @Published private(set) var isRefreshingCatalog: Bool = false
     @Published private(set) var lastSyncWarning: String? = nil
@@ -80,6 +90,38 @@ final class LCControlAgent: ObservableObject {
     /// Serial execution chain for server-initiated `cmd.*` requests so `task.receive()` never blocks or deadlocks while keeping remote commands strictly ordered.
     private var remoteCommandTail: Task<Void, Never>?
     private var isFlushingPendingReleases = false
+    private var refreshingKingdomGames: Set<LCManagedGameCode> = []
+    private var pendingKingdomRemoteVersions: [LCManagedGameCode: String] = [:]
+    private var pendingKingdomForceRefreshGames: Set<LCManagedGameCode> = []
+    private struct LCControlKingdomCacheEnvelope: Codable {
+        let serverEndpointKey: String
+        let version: String
+        let maxKingdomId: Int
+        let kingdoms: [LCControlKingdomItem]
+    }
+    private func kingdomCacheFileURL(for game: LCManagedGameCode) -> URL {
+        LCPath.lcGroupDocPath.appendingPathComponent("control_kingdoms_cache_\(game.rawValue).json")
+    }
+    private var legacyKingdomCacheFileURL: URL {
+        LCPath.lcGroupDocPath.appendingPathComponent("control_kingdoms_cache.json")
+    }
+
+    func maxKingdomId(for game: LCManagedGameCode) -> Int {
+        let fallback = LCGameRegistry.profile(forGameCode: game).defaultMaxKingdomId
+        return maxKingdomIdByGame[game] ?? fallback
+    }
+
+    func kingdomsById(for game: LCManagedGameCode) -> [Int: LCControlKingdomItem] {
+        kingdomsByGame[game] ?? [:]
+    }
+
+    func orderedKingdomIds(for game: LCManagedGameCode) -> [Int] {
+        orderedKingdomIdsByGame[game] ?? []
+    }
+
+    func kingdomsVersion(for game: LCManagedGameCode) -> String {
+        kingdomsVersionByGame[game] ?? ""
+    }
     private lazy var directHTTPSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
@@ -120,6 +162,9 @@ final class LCControlAgent: ObservableObject {
             object: nil
         )
         lastConfiguredServerKey = store.currentServerEndpointKey
+        for game in LCManagedGameCode.allCases {
+            loadCachedKingdomCatalog(for: lastConfiguredServerKey, game: game)
+        }
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             if path.status == .satisfied {
@@ -137,6 +182,23 @@ final class LCControlAgent: ObservableObject {
         if newServerKey != lastConfiguredServerKey {
             lastConfiguredServerKey = newServerKey
             accountCatalog = []
+            maxKingdomId = LCGameRegistry.wos.defaultMaxKingdomId
+            kingdomsById = [:]
+            orderedKingdomIds = []
+            kingdomsVersion = ""
+            maxKingdomIdByGame = [
+                .wos: LCGameRegistry.wos.defaultMaxKingdomId,
+                .kingshot: LCGameRegistry.kingshot.defaultMaxKingdomId,
+            ]
+            kingdomsByGame = [:]
+            orderedKingdomIdsByGame = [:]
+            kingdomsVersionByGame = [:]
+            pendingKingdomRemoteVersions = [:]
+            pendingKingdomForceRefreshGames = []
+            for game in LCManagedGameCode.allCases {
+                try? FileManager.default.removeItem(at: kingdomCacheFileURL(for: game))
+            }
+            try? FileManager.default.removeItem(at: legacyKingdomCacheFileURL)
             lastSyncWarning = nil
             activeLocalLeases.removeAll()
             deferredLockedExits.removeAll()
@@ -187,6 +249,7 @@ final class LCControlAgent: ObservableObject {
 
         let request = makeDeviceRequest(url: wsURL, method: "GET", timeout: 15.0)
         let task = urlSession!.webSocketTask(with: request)
+        task.maximumMessageSize = 8 * 1024 * 1024
         wsTask = task
         task.resume()
 
@@ -447,6 +510,9 @@ final class LCControlAgent: ObservableObject {
         struct CatalogWrap: Decodable {
             let deviceId: String?
             let maxKingdomId: Int?
+            let maxKingdomIds: [String: Int]?
+            let kingdomsVersion: String?
+            let kingdomsVersions: [String: String]?
             let accounts: [LCControlAccountCatalogItem]
         }
         if let decoded = try? JSONDecoder().decode(CatalogWrap.self, from: data) {
@@ -455,9 +521,235 @@ final class LCControlAgent: ObservableObject {
             }
             if let maxK = decoded.maxKingdomId, maxK > 0 {
                 maxKingdomId = maxK
+                maxKingdomIdByGame[.wos] = maxK
+            }
+            if let map = decoded.maxKingdomIds {
+                for (rawCode, val) in map where val > 0 {
+                    if let game = LCManagedGameCode(rawValue: rawCode.lowercased()) {
+                        maxKingdomIdByGame[game] = val
+                        if game == .wos {
+                            maxKingdomId = val
+                        }
+                    }
+                }
             }
             accountCatalog = decoded.accounts
             lastSyncedAt = Date()
+            let remoteVersion = decoded.kingdomsVersion
+            let versionsMap = decoded.kingdomsVersions
+            Task { [weak self] in
+                guard let self else { return }
+                await self.refreshKingdomCatalogIfNeeded(game: .wos, remoteVersion: versionsMap?["wos"] ?? remoteVersion)
+                if let ksVer = versionsMap?["kingshot"] {
+                    await self.refreshKingdomCatalogIfNeeded(game: .kingshot, remoteVersion: ksVer)
+                }
+            }
+        }
+    }
+
+    func refreshKingdomCatalogIfNeeded(game: LCManagedGameCode = .wos, remoteVersion: String?, force: Bool = false) async {
+        guard store.isConfigured, let baseURL = store.normalizedHTTPBaseURL else { return }
+        let trimmedRemote = (remoteVersion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if refreshingKingdomGames.contains(game) {
+            if !trimmedRemote.isEmpty {
+                pendingKingdomRemoteVersions[game] = trimmedRemote
+            }
+            if force {
+                pendingKingdomForceRefreshGames.insert(game)
+            }
+            return
+        }
+        let currentMap = kingdomsById(for: game)
+        let currentVer = kingdomsVersion(for: game)
+        let shouldFetch = force || currentMap.isEmpty || (!trimmedRemote.isEmpty && trimmedRemote != currentVer)
+        guard shouldFetch else { return }
+
+        refreshingKingdomGames.insert(game)
+        let requestServerKey = store.currentServerEndpointKey
+        var channel = "ws"
+        var rawPayload: Data? = nil
+
+        do {
+            rawPayload = try await callControlWS(method: "kingdom.list", payloadObj: ["gameCode": game.rawValue, "force": force], timeout: 15.0)
+        } catch {
+            channel = "http"
+            logEvent("WS kingdom.list (\(game.rawValue)) failed, falling back to HTTP: \(error.localizedDescription)")
+        }
+
+        if rawPayload == nil {
+            var queryItems = [URLQueryItem(name: "gameCode", value: game.rawValue)]
+            if force {
+                queryItems.append(URLQueryItem(name: "refresh", value: "1"))
+            }
+            let url = buildEndpointURL(baseURL, path: "api/device/v1/kingdoms", queryItems: queryItems)
+            let req = makeDeviceRequest(url: url, method: "GET", timeout: 15.0)
+            do {
+                let (data, resp) = try await directHTTPSession.data(for: req)
+                if let httpResp = resp as? HTTPURLResponse, httpResp.statusCode == 200 {
+                    rawPayload = data
+                } else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                    logEvent("HTTP kingdom catalog sync (\(game.rawValue)) failed: status=\(code)")
+                }
+            } catch {
+                logEvent("Kingdom catalog sync (\(game.rawValue)) failed: \(error.localizedDescription)")
+            }
+        }
+
+        guard let payloadData = rawPayload else {
+            finishKingdomRefreshAndCheckPending(for: game)
+            return
+        }
+
+        do {
+            let parsed = try await Task.detached(priority: .utility) { () -> (version: String, maxKingdomId: Int, map: [Int: LCControlKingdomItem], sortedIds: [Int], sortedItems: [LCControlKingdomItem], withChiefs: Int) in
+                struct CompressedWrap: Decodable {
+                    let encoding: String?
+                    let dataB64: String?
+                }
+                let jsonData: Data
+                if let wrap = try? JSONDecoder().decode(CompressedWrap.self, from: payloadData),
+                   wrap.encoding == "deflate-raw+base64",
+                   let b64 = wrap.dataB64,
+                   let compressed = Data(base64Encoded: b64) {
+                    jsonData = try (compressed as NSData).decompressed(using: .zlib) as Data
+                } else {
+                    jsonData = payloadData
+                }
+                let decoded = try JSONDecoder().decode(LCControlKingdomCatalogResponse.self, from: jsonData)
+                var map: [Int: LCControlKingdomItem] = [:]
+                map.reserveCapacity(decoded.kingdoms.count)
+                var withChiefs = 0
+                for item in decoded.kingdoms where item.kingdomId > 0 {
+                    map[item.kingdomId] = item
+                    if item.positiveRegisteredChiefCount > 0 {
+                        withChiefs += 1
+                    }
+                }
+                let sortedIds = map.keys.sorted()
+                let sortedItems = sortedIds.compactMap { map[$0] }
+                return (decoded.version, decoded.maxKingdomId, map, sortedIds, sortedItems, withChiefs)
+            }.value
+            guard store.currentServerEndpointKey == requestServerKey else {
+                finishKingdomRefreshAndCheckPending(for: game)
+                return
+            }
+            applyParsedKingdomCatalog(
+                game: game,
+                version: parsed.version,
+                catalogMaxKingdomId: parsed.maxKingdomId,
+                map: parsed.map,
+                sortedIds: parsed.sortedIds,
+                sortedItems: parsed.sortedItems,
+                serverKey: requestServerKey
+            )
+            logEvent("Kingdom catalog synced [\(game.rawValue)] (\(channel)): total=\(parsed.sortedIds.count), withChiefs=\(parsed.withChiefs), max=\(parsed.maxKingdomId), ver=\(parsed.version)")
+        } catch {
+            logEvent("Kingdom catalog decode failed [\(game.rawValue)] (\(channel)): \(error.localizedDescription)")
+        }
+        finishKingdomRefreshAndCheckPending(for: game)
+    }
+
+    private func finishKingdomRefreshAndCheckPending(for game: LCManagedGameCode) {
+        refreshingKingdomGames.remove(game)
+        let nextForce = pendingKingdomForceRefreshGames.remove(game) != nil
+        let nextRemote = pendingKingdomRemoteVersions.removeValue(forKey: game)
+        if nextForce || (nextRemote != nil && nextRemote != kingdomsVersion(for: game)) {
+            Task { [weak self] in
+                await self?.refreshKingdomCatalogIfNeeded(game: game, remoteVersion: nextRemote, force: nextForce)
+            }
+        }
+    }
+
+    private func applyParsedKingdomCatalog(
+        game: LCManagedGameCode,
+        version: String,
+        catalogMaxKingdomId: Int,
+        map: [Int: LCControlKingdomItem],
+        sortedIds: [Int],
+        sortedItems: [LCControlKingdomItem],
+        serverKey: String
+    ) {
+        kingdomsByGame[game] = map
+        orderedKingdomIdsByGame[game] = sortedIds
+        kingdomsVersionByGame[game] = version
+        var resolvedMax = maxKingdomId(for: game)
+        if catalogMaxKingdomId > 0 {
+            resolvedMax = max(resolvedMax, catalogMaxKingdomId)
+        }
+        if let topId = sortedIds.last {
+            resolvedMax = max(resolvedMax, topId)
+        }
+        maxKingdomIdByGame[game] = resolvedMax
+        if game == .wos {
+            kingdomsById = map
+            orderedKingdomIds = sortedIds
+            kingdomsVersion = version
+            maxKingdomId = resolvedMax
+        }
+        saveCachedKingdomCatalog(
+            game: game,
+            serverKey: serverKey,
+            version: version,
+            maxKingdomId: resolvedMax,
+            kingdoms: sortedItems
+        )
+    }
+
+    private func loadCachedKingdomCatalog(for serverKey: String, game: LCManagedGameCode) {
+        guard !serverKey.isEmpty else { return }
+        let fileURL = kingdomCacheFileURL(for: game)
+        let legacyURL = game == .wos ? legacyKingdomCacheFileURL : nil
+        Task.detached(priority: .utility) { [weak self] in
+            let data = (try? Data(contentsOf: fileURL)) ?? legacyURL.flatMap { try? Data(contentsOf: $0) }
+            guard let data,
+                  let envelope = try? JSONDecoder().decode(LCControlKingdomCacheEnvelope.self, from: data),
+                  envelope.serverEndpointKey == serverKey else {
+                return
+            }
+            var map: [Int: LCControlKingdomItem] = [:]
+            map.reserveCapacity(envelope.kingdoms.count)
+            for item in envelope.kingdoms where item.kingdomId > 0 {
+                map[item.kingdomId] = item
+            }
+            let sortedIds = map.keys.sorted()
+            let finalMap = map
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard self.store.currentServerEndpointKey == serverKey,
+                      self.kingdomsById(for: game).isEmpty else {
+                    return
+                }
+                self.kingdomsByGame[game] = finalMap
+                self.orderedKingdomIdsByGame[game] = sortedIds
+                self.kingdomsVersionByGame[game] = envelope.version
+                if envelope.maxKingdomId > 0 {
+                    self.maxKingdomIdByGame[game] = max(self.maxKingdomId(for: game), envelope.maxKingdomId)
+                }
+                if game == .wos {
+                    self.kingdomsById = finalMap
+                    self.orderedKingdomIds = sortedIds
+                    self.kingdomsVersion = envelope.version
+                    if envelope.maxKingdomId > 0 {
+                        self.maxKingdomId = max(self.maxKingdomId, envelope.maxKingdomId)
+                    }
+                }
+            }
+        }
+    }
+
+    private func saveCachedKingdomCatalog(game: LCManagedGameCode, serverKey: String, version: String, maxKingdomId: Int, kingdoms: [LCControlKingdomItem]) {
+        guard !serverKey.isEmpty else { return }
+        let fileURL = kingdomCacheFileURL(for: game)
+        let envelope = LCControlKingdomCacheEnvelope(
+            serverEndpointKey: serverKey,
+            version: version,
+            maxKingdomId: maxKingdomId,
+            kingdoms: kingdoms
+        )
+        Task.detached(priority: .utility) {
+            guard let encoded = try? JSONEncoder().encode(envelope) else { return }
+            try? encoded.write(to: fileURL, options: .atomic)
         }
     }
 
@@ -652,6 +944,7 @@ final class LCControlAgent: ObservableObject {
                 serverEndpointKey: store.currentServerEndpointKey,
                 containerUuid: containerUUID,
                 accountId: accountId,
+                appIdentifier: snap?.bundleIdentifier ?? store.binding(for: containerUUID)?.resolvedBundleIdentifier,
                 leaseId: heldLease,
                 leaseEpoch: heldEpoch > 0 ? heldEpoch : nil,
                 abortedLaunch: false,
@@ -960,6 +1253,7 @@ final class LCControlAgent: ObservableObject {
                 serverEndpointKey: store.currentServerEndpointKey,
                 containerUuid: containerUUID,
                 accountId: binding.accountId,
+                appIdentifier: binding.resolvedBundleIdentifier,
                 leaseId: held,
                 leaseEpoch: heldEpoch > 0 ? heldEpoch : nil,
                 abortedLaunch: true,
@@ -1064,6 +1358,7 @@ final class LCControlAgent: ObservableObject {
             targetContainerUUID: targetUUID,
             newContainerName: bundle.suggestedContainerName,
             incomingAccountId: bundle.accountId,
+            expectedAppIdentifier: bundle.appIdentifier,
             catalogSnapshot: accountCatalog,
             allowHotSlotReuse: true
         )
@@ -1071,6 +1366,8 @@ final class LCControlAgent: ObservableObject {
         store.upsertBinding(LCControlBindingRecord(
             containerUuid: outcome.containerUUID,
             accountId: bundle.accountId,
+            gameCode: bundle.gameCode ?? LCGameRegistry.resolveGameCode(gameCode: nil, appIdentifier: bundle.appIdentifier).rawValue,
+            appIdentifier: bundle.appIdentifier,
             label: bundle.label.isEmpty ? bundle.accountId : bundle.label,
             sceneState: LCControlSceneState.idleReady.rawValue,
             leaseId: nil,
@@ -1165,6 +1462,7 @@ final class LCControlAgent: ObservableObject {
                 serverEndpointKey: store.currentServerEndpointKey,
                 containerUuid: containerUUID,
                 accountId: item.accountId,
+                appIdentifier: snap.bundleIdentifier,
                 leaseId: heldLease,
                 leaseEpoch: heldEpoch > 0 ? heldEpoch : nil,
                 abortedLaunch: false,
@@ -1347,6 +1645,7 @@ final class LCControlAgent: ObservableObject {
     private func uploadMaterialViaHTTP(snap: LCMaterialSnapshot, accountId: String, trigger: String) async throws -> Int64 {
         var body: [String: Any] = [
             "accountId": accountId,
+            "appIdentifier": snap.bundleIdentifier,
             "containerUuid": snap.containerUUID,
             "containerName": snap.containerName,
             "appVersion": snap.appVersion,
@@ -1457,10 +1756,14 @@ final class LCControlAgent: ObservableObject {
             case .legacyEpochRequired(let msg):
                 // 严禁直接丢弃旧版离线队列里的待回传凭据材料！先将 .lckc/plist 安全备份入库，保留队列项待补齐 epoch 或管理员回收
                 if let lckc, !item.abortedLaunch, !legacyEpochPreservedItemIds.contains(item.effectiveItemId) {
+                    let resolvedBundleId = item.appIdentifier
+                        ?? LCMaterialService.shared.findContainerAndApp(containerUUID: item.containerUuid)?.0.bundleIdentifier
+                        ?? store.binding(for: item.containerUuid)?.resolvedBundleIdentifier
+                        ?? LCGameRegistry.wos.bundleIdentifier
                     let snap = LCMaterialSnapshot(
                         containerUUID: item.containerUuid,
                         containerName: item.containerUuid,
-                        bundleIdentifier: "com.gof.global",
+                        bundleIdentifier: resolvedBundleId,
                         appVersion: item.appVersion,
                         lckcData: lckc,
                         prefsData: prefs
@@ -1581,6 +1884,7 @@ final class LCControlAgent: ObservableObject {
                 serverEndpointKey: store.currentServerEndpointKey,
                 containerUuid: uuid,
                 accountId: accountId,
+                appIdentifier: snap?.bundleIdentifier ?? store.binding(for: uuid)?.resolvedBundleIdentifier,
                 leaseId: heldLease,
                 leaseEpoch: heldEpoch > 0 ? heldEpoch : nil,
                 abortedLaunch: false,

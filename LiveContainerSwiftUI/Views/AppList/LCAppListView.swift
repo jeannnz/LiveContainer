@@ -520,15 +520,16 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     @ViewBuilder
     private func appRowView(for app: LCAppModel) -> some View {
-        if app.bundleIdentifier == LCWOSNewAccountManager.wosBundleIdentifier && sharedModel.multiLCStatus != 2 {
-            let hasActiveSession = wosNewAccountManager.activeSession != nil
+        if LCGameRegistry.isManagedGame(bundleIdentifier: app.bundleIdentifier) && sharedModel.multiLCStatus != 2 {
+            let bid = app.bundleIdentifier
+            let hasActiveSession = wosNewAccountManager.session(for: bid) != nil
             VStack(spacing: 8) {
                 LCAppBanner(
                     appModel: app,
                     delegate: self,
                     runButtonTitleOverride: "lc.appBanner.createNewAccount".loc,
                     isRunButtonHidden: hasActiveSession,
-                    isRunButtonBusy: wosNewAccountManager.isPreparing,
+                    isRunButtonBusy: wosNewAccountManager.isPreparing(for: bid),
                     customRunAction: {
                         Task { await wosNewAccountManager.startCreateNewAccount(for: app) }
                     }
@@ -545,9 +546,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
 
     private func syncWOSNewAccountSession() {
-        let wosApp = (sharedModel.apps + sharedModel.hiddenApps)
-            .first(where: { $0.bundleIdentifier == LCWOSNewAccountManager.wosBundleIdentifier })
-        wosNewAccountManager.restoreOrDetectSession(for: wosApp)
+        let managedApps = (sharedModel.apps + sharedModel.hiddenApps)
+            .filter { LCGameRegistry.isManagedGame(bundleIdentifier: $0.bundleIdentifier) }
+        for app in managedApps {
+            wosNewAccountManager.restoreOrDetectSession(for: app)
+        }
     }
 
     func onAppear() {

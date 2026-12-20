@@ -395,8 +395,18 @@
 
 - (void)appSceneVC:(AppSceneViewController*)vc didUpdateFromSettings:(UIMutableApplicationSceneSettings *)baseSettings transitionContext:(id)newContext lifecycleActionType:(uint32_t)actionType {
     [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+        UIInterfaceOrientation orientation = baseSettings.interfaceOrientation;
+        if (orientation == UIInterfaceOrientationUnknown) {
+            orientation = self.view.window.windowScene.interfaceOrientation;
+        }
+        if (orientation == UIInterfaceOrientationUnknown) {
+            orientation = UIApp.statusBarOrientation;
+        }
+        if (orientation == UIInterfaceOrientationUnknown) {
+            orientation = UIInterfaceOrientationPortrait;
+        }
         settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
-        settings.interfaceOrientation = baseSettings.interfaceOrientation;
+        settings.interfaceOrientation = orientation;
         settings.deviceOrientation = baseSettings.deviceOrientation;
         settings.foreground = YES;
         
@@ -405,12 +415,19 @@
         } else {
             [self updateWindowedFrameWithSettings:settings];
         }
-        CGRect newFrame = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - self.navigationBar.frame.size.height/self.scaleRatio);
-        
-        if(UIInterfaceOrientationIsLandscape(baseSettings.interfaceOrientation)) {
-            settings.frame = CGRectMake(0, 0, newFrame.size.height, newFrame.size.width);
+        CGRect newFrame;
+        if (!self.appSceneVC.usesHostingControllerAPI && self.scaleRatio > 0) {
+            newFrame = CGRectMake(0, 0, self.view.bounds.size.width / self.scaleRatio, (self.view.bounds.size.height - self.navigationBar.frame.size.height) / self.scaleRatio);
         } else {
-            settings.frame = CGRectMake(0, 0, newFrame.size.width, newFrame.size.height);
+            newFrame = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - self.navigationBar.frame.size.height/self.scaleRatio);
+        }
+        
+        if (newFrame.size.width >= 1.0 && newFrame.size.height >= 1.0) {
+            if(UIInterfaceOrientationIsLandscape(orientation)) {
+                settings.frame = CGRectMake(0, 0, newFrame.size.height, newFrame.size.width);
+            } else {
+                settings.frame = CGRectMake(0, 0, newFrame.size.width, newFrame.size.height);
+            }
         }
     }];
 }

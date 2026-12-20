@@ -225,6 +225,26 @@
         [center removeObserver:self.extension name:UIApplicationDidEnterBackgroundNotification object:UIApp];
         [center removeObserver:self.extension name:UIApplicationWillEnterForegroundNotification object:UIApp];
     } else {
+        if (self.view.frame.size.width < 1.0 || self.view.frame.size.height < 1.0) {
+            [self.parentViewController.view layoutIfNeeded];
+        }
+        CGRect initialFrame = self.view.frame;
+        if (self.scaleRatio > 0) {
+            initialFrame.size.width /= self.scaleRatio;
+            initialFrame.size.height /= self.scaleRatio;
+        }
+        if (initialFrame.size.width < 1.0 || initialFrame.size.height < 1.0) {
+            CGRect fallbackBounds = self.view.window ? self.view.window.bounds : UIScreen.mainScreen.bounds;
+            initialFrame = CGRectMake(0, 0, MAX(1.0, fallbackBounds.size.width), MAX(1.0, fallbackBounds.size.height));
+        }
+        UIInterfaceOrientation initialOrientation = self.view.window.windowScene.interfaceOrientation;
+        if (initialOrientation == UIInterfaceOrientationUnknown) {
+            initialOrientation = UIApp.statusBarOrientation;
+        }
+        if (initialOrientation == UIInterfaceOrientationUnknown) {
+            initialOrientation = UIInterfaceOrientationPortrait;
+        }
+
         self.sceneID = [NSString stringWithFormat:@"sceneID:%@-%@", @"LiveProcess", self.dataUUID];
         FBSMutableSceneDefinition *definition = [PrivClass(FBSMutableSceneDefinition) definition];
         definition.identity = [PrivClass(FBSSceneIdentity) identityForIdentifier:self.sceneID];
@@ -233,6 +253,23 @@
         
         FBSMutableSceneParameters *parameters = [PrivClass(FBSMutableSceneParameters) parametersForSpecification:specification];
         [parameters updateSettingsWithBlock:updateSceneSettings];
+        // Legacy FBSceneManager path (iOS < 18) must carry non-zero initial geometry and orientation;
+        // otherwise Metal/Unity guests assert when allocating the initial 0x0 texture.
+        [parameters updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.userInterfaceStyle = self.traitCollection.userInterfaceStyle;
+            settings.deviceOrientation = UIDevice.currentDevice.orientation;
+            settings.interfaceOrientation = initialOrientation;
+            if (UIInterfaceOrientationIsLandscape(initialOrientation)) {
+                settings.frame = CGRectMake(0, 0, initialFrame.size.height, initialFrame.size.width);
+            } else {
+                settings.frame = CGRectMake(0, 0, initialFrame.size.width, initialFrame.size.height);
+            }
+            if (self.isNativeWindow) {
+                UIEdgeInsets defaultInsets = self.view.window ? self.view.window.safeAreaInsets : UIEdgeInsetsZero;
+                settings.peripheryInsets = defaultInsets;
+                settings.safeAreaInsetsPortrait = defaultInsets;
+            }
+        }];
         [parameters updateClientSettingsWithBlock:updateSceneClientSettings];
         FBScene *scene = [[PrivClass(FBSceneManager) sharedInstance] createSceneWithDefinition:definition initialParameters:parameters];
         self.presenter = [scene.uiPresentationManager createPresenterWithIdentifier:self.sceneID];
@@ -241,8 +278,11 @@
         }];
         [self.presenter activate];
         
-        self.contentView = [[UIView alloc] init];
+        self.contentView = [[UIView alloc] initWithFrame:self.view.bounds];
         [self.contentView addSubview:self.presenter.presentationView];
+        if ([self.delegate respondsToSelector:@selector(appSceneVCWillActivateScene:)]) {
+            [self.delegate appSceneVCWillActivateScene:self];
+        }
     }
     [self.view addSubview:_contentView];
     
@@ -321,8 +361,11 @@
 }
 
 - (void)viewWillLayoutSubviews {
+    if (!self.usesHostingControllerAPI && self.contentView) {
+        self.contentView.frame = self.view.bounds;
+    }
     /// For native window we let iPadOS handle it however it wants, which is usually live resize (autoresizingMask set in appSceneVCWillActivateScene)
-    if(_contentView.autoresizingMask != (UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight)) {
+    if(!self.usesHostingControllerAPI || _contentView.autoresizingMask != (UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight)) {
         [self updateFrameWithSettingsBlock:nil];
     }
 }
@@ -334,9 +377,16 @@
         }
         [self updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
             settings.deviceOrientation = UIDevice.currentDevice.orientation;
-            settings.interfaceOrientation = self.view.window.windowScene.interfaceOrientation;
+            UIInterfaceOrientation orientation = self.view.window.windowScene.interfaceOrientation;
+            if (orientation == UIInterfaceOrientationUnknown) {
+                orientation = UIApp.statusBarOrientation;
+            }
+            if (orientation == UIInterfaceOrientationUnknown) {
+                orientation = UIInterfaceOrientationPortrait;
+            }
+            settings.interfaceOrientation = orientation;
             CGRect frame = self.view.frame;
-            if(!self.usesHostingControllerAPI) {
+            if(!self.usesHostingControllerAPI && self.scaleRatio > 0) {
                 frame.size.width /= self.scaleRatio;
                 frame.size.height /= self.scaleRatio;
             }
@@ -345,7 +395,9 @@
                 frame.size.width = size.height;
                 frame.size.height = size.width;
             }
-            settings.frame = frame;
+            if (frame.size.width >= 1.0 && frame.size.height >= 1.0) {
+                settings.frame = frame;
+            }
             if(block) {
                 block(settings);
             }

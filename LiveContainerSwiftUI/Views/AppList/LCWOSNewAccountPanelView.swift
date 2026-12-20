@@ -17,8 +17,14 @@ struct LCWOSNewAccountPanelView: View {
     @State private var showDiscardConfirm: Bool = false
     @State private var isGiftResultsExpanded: Bool = true
 
-    private var session: LCWOSNewAccountSession? { manager.activeSession }
-    private var profile: LCLocalGamePrefsProfile? { manager.profile }
+    private var bundleId: String { appModel.bundleIdentifier }
+    private var gameProfile: LCManagedGameProfile? { LCGameRegistry.profile(forBundleIdentifier: bundleId) }
+    private var session: LCWOSNewAccountSession? { manager.session(for: bundleId) }
+    private var profile: LCLocalGamePrefsProfile? { manager.profile(for: bundleId) }
+    private var isUploading: Bool { manager.isUploading(for: bundleId) }
+    private var isPreparing: Bool { manager.isPreparing(for: bundleId) }
+    private var isRefreshing: Bool { manager.isRefreshingProfile(for: bundleId) }
+    private var isRunning: Bool { manager.isRunning(for: bundleId) }
     private var hasProfile: Bool { profile?.hasValidGameAccount == true }
 
     var body: some View {
@@ -34,14 +40,15 @@ struct LCWOSNewAccountPanelView: View {
                     waitingHintView
                 }
 
-                if let giftSnapshot = giftDisplaySnapshot(for: session.containerUUID) {
+                if gameProfile?.supportsGiftRedeem == true,
+                   let giftSnapshot = giftDisplaySnapshot(for: session.containerUUID) {
                     giftRedeemSection(snapshot: giftSnapshot)
                 }
 
                 TextField("lc.accounts.customLabelPlaceholder".loc, text: $customLabel)
                     .textFieldStyle(.roundedBorder)
                     .font(.subheadline)
-                    .disabled(manager.isUploading)
+                    .disabled(isUploading)
 
                 actionBar
             }
@@ -93,7 +100,7 @@ struct LCWOSNewAccountPanelView: View {
             Button {
                 Task { await manager.refreshProfile(for: appModel) }
             } label: {
-                if manager.isRefreshingProfile {
+                if isRefreshing {
                     ProgressView()
                         .scaleEffect(0.75)
                         .frame(width: 22, height: 22)
@@ -105,14 +112,14 @@ struct LCWOSNewAccountPanelView: View {
                 }
             }
             .buttonStyle(.plain)
-            .disabled(manager.isRefreshingProfile || manager.isUploading)
+            .disabled(isRefreshing || isUploading)
             .accessibilityLabel(Text("lc.accounts.action.refresh".loc))
         }
     }
 
     private var statusPill: some View {
         let (title, color): (String, Color) = {
-            if manager.isRunning {
+            if isRunning {
                 return ("lc.wos.newAccount.status.running".loc, .blue)
             }
             if hasProfile {
@@ -142,7 +149,8 @@ struct LCWOSNewAccountPanelView: View {
                     badgeChip(text: "#\(kid)", tint: .accentColor)
                 }
                 if let lv = profile.furnaceLv, lv > 0 {
-                    badgeChip(text: "lc.accounts.furnaceBadge %lld".localizeWithFormat(Int64(lv)), tint: .orange)
+                    let badgeKey = gameProfile?.cityLevelBadgeLocKey ?? "lc.accounts.furnaceBadge %lld"
+                    badgeChip(text: badgeKey.localizeWithFormat(Int64(lv)), tint: .orange)
                 }
                 if let lang = profile.gameLanguage, !lang.isEmpty {
                     badgeChip(text: lang, tint: .secondary)
@@ -185,40 +193,40 @@ struct LCWOSNewAccountPanelView: View {
                 let labelToSend = customLabel
                 Task {
                     await manager.uploadActiveAccount(for: appModel, customLabel: labelToSend)
-                    if manager.activeSession == nil {
+                    if manager.session(for: bundleId) == nil {
                         customLabel = ""
                     }
                 }
             } label: {
                 HStack(spacing: 6) {
-                    if manager.isUploading {
+                    if isUploading {
                         ProgressView()
                             .tint(.white)
                             .scaleEffect(0.85)
                     } else {
                         Image(systemName: "icloud.and.arrow.up.fill")
                     }
-                    Text(manager.isUploading ? "lc.wos.newAccount.uploading".loc : "lc.wos.newAccount.uploadButton".loc)
+                    Text(isUploading ? "lc.wos.newAccount.uploading".loc : "lc.wos.newAccount.uploadButton".loc)
                         .font(.subheadline.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(manager.isUploading || manager.isPreparing)
+            .disabled(isUploading || isPreparing)
 
             Button {
                 Task { await manager.reopenSessionGame(for: appModel) }
             } label: {
                 Label(
-                    manager.isRunning ? "lc.wos.newAccount.switchBack".loc : "lc.wos.newAccount.continueGame".loc,
+                    isRunning ? "lc.wos.newAccount.switchBack".loc : "lc.wos.newAccount.continueGame".loc,
                     systemImage: "play.fill"
                 )
                 .font(.caption.weight(.semibold))
                 .padding(.vertical, 8)
             }
             .buttonStyle(.bordered)
-            .disabled(manager.isUploading || manager.isPreparing)
+            .disabled(isUploading || isPreparing)
 
             Button(role: .destructive) {
                 showDiscardConfirm = true
@@ -228,7 +236,7 @@ struct LCWOSNewAccountPanelView: View {
                     .padding(.vertical, 8)
             }
             .buttonStyle(.bordered)
-            .disabled(manager.isUploading || manager.isPreparing)
+            .disabled(isUploading || isPreparing)
             .accessibilityLabel(Text("lc.wos.newAccount.discard".loc))
         }
     }

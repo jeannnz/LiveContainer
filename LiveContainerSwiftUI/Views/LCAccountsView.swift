@@ -49,8 +49,10 @@ struct LCAccountsView: View {
     @State private var searchText: String = ""
     @FocusState private var isSearchFieldFocused: Bool
 
-    // Grid View State
+    // Game & Grid View State
+    @AppStorage("LCAccountsSelectedGameCode") private var selectedGameRaw: String = LCManagedGameCode.wos.rawValue
     @State private var onlyOwnedKingdoms: Bool = false
+    @State private var onlyRegisteredChiefKingdoms: Bool = false
     @State private var selectedFilter: LCAccountFilterTab = .all
     @State private var selectedRangeId: String = "all"
     @State private var sortDescending: Bool = true
@@ -58,12 +60,36 @@ struct LCAccountsView: View {
 
     // Local Container Snapshot & Sheets
     @State private var localProfilesByContainer: [String: LCLocalGamePrefsProfile] = [:]
-    @State private var unmanagedGameContainerCount: Int = 0
+    @State private var unmanagedCountByGame: [LCManagedGameCode: Int] = [:]
     @State private var localSnapshotTask: Task<Void, Never>? = nil
     @State private var detailAccount: LCControlAccountCatalogItem? = nil
     @State private var reclaimCandidate: LCControlAccountCatalogItem? = nil
     @State private var showRegisterSheet: Bool = false
     @State private var showControlSettings: Bool = false
+
+    private var selectedGame: LCManagedGameCode {
+        LCManagedGameCode(rawValue: selectedGameRaw) ?? .wos
+    }
+
+    private var selectedGameProfile: LCManagedGameProfile {
+        LCGameRegistry.profile(forGameCode: selectedGame)
+    }
+
+    private var gameScopedCatalog: [LCControlAccountCatalogItem] {
+        agent.accountCatalog.filter { $0.resolvedGameCode == selectedGame }
+    }
+
+    private var selectedKingdomsById: [Int: LCControlKingdomItem] {
+        agent.kingdomsById(for: selectedGame)
+    }
+
+    private var selectedOrderedKingdomIds: [Int] {
+        agent.orderedKingdomIds(for: selectedGame)
+    }
+
+    private var unmanagedGameContainerCount: Int {
+        unmanagedCountByGame[selectedGame] ?? 0
+    }
 
     // Runtime Action Feedback
     @State private var busyAccountId: String? = nil
@@ -99,7 +125,7 @@ struct LCAccountsView: View {
                     if bindingStore.isConfigured {
                         HStack(spacing: 14) {
                             Button {
-                                Task { await reloadCatalog(silent: false) }
+                                Task { await reloadCatalog(silent: false, forceKingdoms: true) }
                             } label: {
                                 if agent.isRefreshingCatalog {
                                     ProgressView()
@@ -207,7 +233,7 @@ struct LCAccountsView: View {
             checkCooldownExpiration(at: tick)
         }
         .sheet(isPresented: $showRegisterSheet) {
-            LCRegisterLocalContainerSheet(isPresented: $showRegisterSheet) { msg in
+            LCRegisterLocalContainerSheet(initialGame: selectedGame, isPresented: $showRegisterSheet) { msg in
                 refreshLocalProfilesSnapshot()
                 alertTitle = "lc.common.success".loc
                 alertMessage = msg
@@ -348,7 +374,7 @@ struct LCAccountsView: View {
                                             } else {
                                                 Color.clear
                                                     .frame(maxWidth: .infinity)
-                                                    .frame(height: 50)
+                                                    .frame(height: 58)
                                             }
                                         }
                                     }
@@ -378,7 +404,7 @@ struct LCAccountsView: View {
                     }
                     .background(Color(UIColor.systemGroupedBackground))
                     .refreshable {
-                        await reloadCatalog(silent: true)
+                        await reloadCatalog(silent: true, forceKingdoms: true)
                     }
                     .onChange(of: selectedRangeId) { _ in
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -433,6 +459,51 @@ struct LCAccountsView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
             }
+
+            // Row 0: Game Switcher (WOS / Kingshot)
+            HStack(spacing: 6) {
+                ForEach(LCManagedGameCode.allCases) { game in
+                    let prof = LCGameRegistry.profile(forGameCode: game)
+                    let isSelected = selectedGame == game
+                    let count = agent.accountCatalog.filter { $0.resolvedGameCode == game }.count
+                    Button {
+                        guard selectedGame != game else { return }
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedGameRaw = game.rawValue
+                            expandedKingdomId = nil
+                            selectedRangeId = "all"
+                            onlyRegisteredChiefKingdoms = false
+                        }
+                        Task {
+                            await agent.refreshKingdomCatalogIfNeeded(game: game, remoteVersion: nil)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(prof.localizationKey.loc)
+                                .font(.caption.weight(.semibold))
+                            Text("\(count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(isSelected ? Color.white.opacity(0.24) : Color(UIColor.tertiarySystemFill))
+                                .clipShape(Capsule())
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(isSelected ? Color.accentColor : Color(UIColor.secondarySystemGroupedBackground))
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? Color.clear : Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, isSearchVisible ? 2 : 8)
 
             // Row 1: Connection Status + Kingdom Coverage + All/Owned Toggle
             HStack(spacing: 6) {
@@ -517,9 +588,38 @@ struct LCAccountsView: View {
                             .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        if tab == .all {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    onlyRegisteredChiefKingdoms.toggle()
+                                    if onlyRegisteredChiefKingdoms {
+                                        selectedRangeId = "all"
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "person.2.fill")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(onlyRegisteredChiefKingdoms ? Color.white : Color.blue)
+                                    Text("lc.accounts.filter.registeredChiefs".loc)
+                                        .font(.caption)
+                                        .fontWeight(onlyRegisteredChiefKingdoms ? .semibold : .regular)
+                                    Text("\(registeredChiefKingdomCount)")
+                                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                        .opacity(onlyRegisteredChiefKingdoms ? 0.92 : 0.65)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(onlyRegisteredChiefKingdoms ? Color.blue : Color(UIColor.secondarySystemFill))
+                                .foregroundStyle(onlyRegisteredChiefKingdoms ? Color.white : Color.primary)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
 
-                    if !onlyOwnedKingdoms && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !onlyOwnedKingdoms && !onlyRegisteredChiefKingdoms && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Rectangle()
                             .fill(Color.secondary.opacity(0.25))
                             .frame(width: 1, height: 14)
@@ -578,6 +678,14 @@ struct LCAccountsView: View {
     @ViewBuilder
     private func kingdomGridTile(kingdomId: Int, accounts: [LCControlAccountCatalogItem], isExpanded: Bool) -> some View {
         let hasAccounts = !accounts.isEmpty
+        let meta = selectedKingdomsById[kingdomId]
+        let chiefCount = meta?.positiveRegisteredChiefCount ?? 0
+        let subLabel: String? = {
+            if let mergedTo = meta?.mergedIntoKid, mergedTo > 0 {
+                return "→\(mergedTo)"
+            }
+            return meta?.shortLanguageBadge
+        }()
 
         if hasAccounts {
             let stateBorderColor = kingdomAggregateStateColor(for: accounts)
@@ -588,29 +696,48 @@ struct LCAccountsView: View {
                 }
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    Text(verbatim: String(kingdomId))
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(isExpanded ? Color.white : Color.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                        .background(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(isExpanded ? stateBorderColor : Color(UIColor.secondarySystemGroupedBackground))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(
-                                    stateBorderColor.opacity(isExpanded ? 1.0 : 0.82),
-                                    lineWidth: isExpanded ? 2.0 : 1.8
-                                )
-                        )
-                        .shadow(
-                            color: isExpanded ? stateBorderColor.opacity(0.28) : Color.black.opacity(0.045),
-                            radius: isExpanded ? 5 : 2,
-                            y: isExpanded ? 2 : 1
-                        )
+                    VStack(spacing: 1.5) {
+                        Text(verbatim: String(kingdomId))
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .foregroundStyle(isExpanded ? Color.white : Color.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+
+                        if let subLabel {
+                            Text(verbatim: subLabel)
+                                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(isExpanded ? Color.white.opacity(0.88) : Color.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+
+                        if chiefCount > 0 {
+                            Text(verbatim: "lc.accounts.kingdom.chiefsShort %lld".localizeWithFormat(Int64(chiefCount)))
+                                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                .foregroundStyle(isExpanded ? Color.white.opacity(0.92) : Color.accentColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.72)
+                        }
+                    }
+                    .padding(.top, accounts.count > 1 ? 3 : 0)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 58)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(isExpanded ? stateBorderColor : Color(UIColor.secondarySystemGroupedBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(
+                                stateBorderColor.opacity(isExpanded ? 1.0 : 0.82),
+                                lineWidth: isExpanded ? 2.0 : 1.8
+                            )
+                    )
+                    .shadow(
+                        color: isExpanded ? stateBorderColor.opacity(0.28) : Color.black.opacity(0.045),
+                        radius: isExpanded ? 5 : 2,
+                        y: isExpanded ? 2 : 1
+                    )
 
                     if accounts.count > 1 {
                         Text(verbatim: String(accounts.count))
@@ -620,25 +747,43 @@ struct LCAccountsView: View {
                             .padding(.horizontal, 2)
                             .background(isExpanded ? Color.white : stateBorderColor)
                             .clipShape(Capsule())
-                            .offset(x: -3, y: 3)
+                            .offset(x: -2.5, y: 2.5)
                     }
                 }
             }
             .buttonStyle(.plain)
         } else {
             // Muted inactive kingdom tile (no accounts)
-            Text(verbatim: String(kingdomId))
-                .font(.system(size: 12.5, weight: .regular, design: .rounded))
-                .foregroundStyle(Color(UIColor.quaternaryLabel))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-                .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(Color(UIColor.tertiarySystemFill).opacity(0.45))
-                )
-                .allowsHitTesting(false)
+            VStack(spacing: 1.5) {
+                Text(verbatim: String(kingdomId))
+                    .font(.system(size: 12.5, weight: .regular, design: .rounded))
+                    .foregroundStyle(Color(UIColor.quaternaryLabel))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                if let subLabel {
+                    Text(verbatim: subLabel)
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color(UIColor.tertiaryLabel))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+
+                if chiefCount > 0 {
+                    Text(verbatim: "lc.accounts.kingdom.chiefsShort %lld".localizeWithFormat(Int64(chiefCount)))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.blue)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 58)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color(UIColor.tertiarySystemFill).opacity(0.45))
+            )
+            .allowsHitTesting(false)
         }
     }
 
@@ -669,37 +814,111 @@ struct LCAccountsView: View {
 
     private func expandedKingdomDrawer(kingdomId: Int, accounts: [LCControlAccountCatalogItem]) -> some View {
         let accent = kingdomAggregateStateColor(for: accounts)
+        let meta = selectedKingdomsById[kingdomId]
+        let trimmedName = (meta?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let langName = meta?.displayLanguageName
+        let flagId = (meta?.flagId ?? 0) > 0 ? meta?.flagId : nil
+        let mergedTo = (meta?.mergedIntoKid ?? 0) > 0 ? meta?.mergedIntoKid : nil
+        let chiefCount = meta?.positiveRegisteredChiefCount ?? 0
+        let hasMetaStrip = !trimmedName.isEmpty || langName != nil || flagId != nil || mergedTo != nil || chiefCount > 0
+
         return VStack(spacing: 0) {
             // Subtle Drawer Header
-            HStack(spacing: 6) {
-                Text(verbatim: "lc.accounts.kingdomTitle %@".localizeWithFormat(String(kingdomId)))
-                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(verbatim: "lc.accounts.kingdomTitle %@".localizeWithFormat(String(kingdomId)))
+                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.primary)
 
-                Text(verbatim: "lc.accounts.drawerCount %lld".localizeWithFormat(Int64(accounts.count)))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(Color(UIColor.tertiarySystemFill))
-                    .clipShape(Capsule())
+                    Text(verbatim: "lc.accounts.drawerCount %lld".localizeWithFormat(Int64(accounts.count)))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color(UIColor.tertiarySystemFill))
+                        .clipShape(Capsule())
 
-                Spacer()
+                    Spacer()
 
-                Text("lc.accounts.longPressHint".loc)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    Text("lc.accounts.longPressHint".loc)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
 
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        expandedKingdomId = nil
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            expandedKingdomId = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(Color(UIColor.tertiaryLabel))
                     }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(Color(UIColor.tertiaryLabel))
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                if hasMetaStrip {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            if !trimmedName.isEmpty {
+                                Text(verbatim: trimmedName)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color(UIColor.tertiarySystemFill))
+                                    .clipShape(Capsule())
+                            }
+                            if let langName {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "globe")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                    Text(verbatim: langName)
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color(UIColor.tertiarySystemFill))
+                                .clipShape(Capsule())
+                            }
+                            if let flagId {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "flag.fill")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                    Text(verbatim: "lc.accounts.kingdom.flag %lld".localizeWithFormat(Int64(flagId)))
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color(UIColor.tertiarySystemFill))
+                                .clipShape(Capsule())
+                            }
+                            if chiefCount > 0 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "person.2.fill")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                    Text(verbatim: "lc.accounts.kingdom.registeredChiefs %lld".localizeWithFormat(Int64(chiefCount)))
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(.blue)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.12))
+                                .clipShape(Capsule())
+                            }
+                            if let mergedTo {
+                                Text(verbatim: "lc.accounts.kingdom.mergedTo %lld".localizeWithFormat(Int64(mergedTo)))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8.5)
@@ -745,10 +964,11 @@ struct LCAccountsView: View {
                     briefStatusPill(for: item, effectiveState: effectiveState, remCooldown: remCooldown)
 
                     if let lv = furnace, lv > 0 {
+                        let gProf = LCGameRegistry.profile(forGameCode: item.resolvedGameCode)
                         HStack(spacing: 2) {
-                            Image(systemName: "flame.fill")
+                            Image(systemName: item.resolvedGameCode == .kingshot ? "building.columns.fill" : "flame.fill")
                                 .font(.system(size: 8.5))
-                            Text(verbatim: "lc.accounts.furnaceBadge %lld".localizeWithFormat(Int64(lv)))
+                            Text(verbatim: gProf.cityLevelBadgeLocKey.localizeWithFormat(Int64(lv)))
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                         }
                         .padding(.horizontal, 6)
@@ -985,10 +1205,11 @@ struct LCAccountsView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
-            if onlyOwnedKingdoms || selectedFilter != .all || !searchText.isEmpty {
+            if onlyOwnedKingdoms || onlyRegisteredChiefKingdoms || selectedFilter != .all || !searchText.isEmpty {
                 Button("lc.accounts.resetFilters".loc) {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         onlyOwnedKingdoms = false
+                        onlyRegisteredChiefKingdoms = false
                         selectedFilter = .all
                         selectedRangeId = "all"
                         searchText = ""
@@ -1004,8 +1225,9 @@ struct LCAccountsView: View {
     // MARK: - Grid Range & Grouping Computation
 
     private var effectiveMaxKingdomId: Int {
-        let maxFromCatalog = agent.accountCatalog.compactMap { effectiveKingdomId(for: $0) }.max() ?? 0
-        return max(agent.maxKingdomId, maxFromCatalog, 4905)
+        let maxFromCatalog = gameScopedCatalog.compactMap { effectiveKingdomId(for: $0) }.max() ?? 0
+        let maxFromKingdoms = selectedOrderedKingdomIds.last ?? 0
+        return max(agent.maxKingdomId(for: selectedGame), maxFromCatalog, maxFromKingdoms, selectedGameProfile.defaultMaxKingdomId)
     }
 
     private var kingdomRangeBuckets: [LCKingdomRangeBucket] {
@@ -1025,7 +1247,7 @@ struct LCAccountsView: View {
     }
 
     private func bucketContainsOwnedKingdom(_ bucket: LCKingdomRangeBucket) -> Bool {
-        for acc in agent.accountCatalog {
+        for acc in gameScopedCatalog {
             if let k = effectiveKingdomId(for: acc), k >= bucket.lower && k <= bucket.upper {
                 return true
             }
@@ -1055,31 +1277,74 @@ struct LCAccountsView: View {
         filteredAccounts.filter { (effectiveKingdomId(for: $0) ?? 0) <= 0 }
     }
 
+    private var registeredChiefKingdomCount: Int {
+        selectedKingdomsById.values.reduce(0) { acc, item in
+            acc + (item.positiveRegisteredChiefCount > 0 ? 1 : 0)
+        }
+    }
+
     private func buildGridRows(grouped: [Int: [LCControlAccountCatalogItem]]) -> [LCKingdomGridRow] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let maxK = effectiveMaxKingdomId
+        let kMap = selectedKingdomsById
+        let orderedIds = selectedOrderedKingdomIds
         var ids: [Int] = []
 
         if !q.isEmpty {
-            let numericClean = q.replacingOccurrences(of: "#", with: "").replacingOccurrences(of: "k", with: "")
             var matched = Set(grouped.keys)
-            if let exactKid = Int(numericClean), exactKid >= 1 && exactKid <= maxK {
-                matched.insert(exactKid)
+            if !onlyOwnedKingdoms {
+                let numericClean = q.replacingOccurrences(of: "#", with: "").replacingOccurrences(of: "k", with: "")
+                if let exactKid = Int(numericClean), exactKid >= 1 && exactKid <= maxK {
+                    matched.insert(exactKid)
+                }
+                let langSearchMap = LCControlKingdomItem.localizedSearchMap()
+                for item in kMap.values {
+                    let nameHit = (item.name ?? "").lowercased().contains(q)
+                    let resolvedKey = item.resolvedLanguageKey
+                    let keyHit = !resolvedKey.isEmpty && resolvedKey.lowercased().contains(q)
+                    let lookupKey = !resolvedKey.isEmpty ? resolvedKey : (item.languageId == 1 ? "all" : "")
+                    let localizedPair = langSearchMap[lookupKey]
+                    let badgeHit = localizedPair?.badge.contains(q) ?? false
+                    let langHit = localizedPair?.display.contains(q) ?? false
+                    if nameHit || keyHit || badgeHit || langHit {
+                        matched.insert(item.kingdomId)
+                    }
+                }
             }
             ids = matched.sorted { sortDescending ? ($0 > $1) : ($0 < $1) }
         } else if onlyOwnedKingdoms {
             ids = grouped.keys.sorted { sortDescending ? ($0 > $1) : ($0 < $1) }
+        } else if onlyRegisteredChiefKingdoms {
+            ids = kMap.values
+                .filter { $0.positiveRegisteredChiefCount > 0 }
+                .map(\.kingdomId)
         } else {
             let bucket = kingdomRangeBuckets.first(where: { $0.id == selectedRangeId }) ?? kingdomRangeBuckets[0]
             let lo = max(1, bucket.lower)
             let hi = min(maxK, bucket.upper)
             if lo <= hi {
-                if sortDescending {
+                if !orderedIds.isEmpty {
+                    var unionSet = Set(orderedIds)
+                    unionSet.formUnion(grouped.keys)
+                    let filtered = unionSet.filter { $0 >= lo && $0 <= hi }
+                    ids = filtered.sorted { sortDescending ? ($0 > $1) : ($0 < $1) }
+                } else if sortDescending {
                     ids = Array(stride(from: hi, through: lo, by: -1))
                 } else {
                     ids = Array(lo...hi)
                 }
             }
+        }
+
+        if onlyRegisteredChiefKingdoms {
+            ids = ids
+                .filter { (kMap[$0]?.positiveRegisteredChiefCount ?? 0) > 0 }
+                .sorted { lhs, rhs in
+                    let lc = kMap[lhs]?.positiveRegisteredChiefCount ?? 0
+                    let rc = kMap[rhs]?.positiveRegisteredChiefCount ?? 0
+                    if lc != rc { return lc > rc }
+                    return sortDescending ? (lhs > rhs) : (lhs < rhs)
+                }
         }
 
         let cols = max(1, gridColumns)
@@ -1114,20 +1379,31 @@ struct LCAccountsView: View {
 
     private func refreshLocalProfilesSnapshot() {
         localSnapshotTask?.cancel()
-        let knownFPIDs = Set(agent.accountCatalog.compactMap(\.fpid).filter { !$0.isEmpty })
-        let knownUIDs = Set(agent.accountCatalog.compactMap(\.uid).filter { $0 > 0 })
+        var knownFPIDsByGame: [LCManagedGameCode: Set<String>] = [:]
+        var knownUIDsByGame: [LCManagedGameCode: Set<Int64>] = [:]
+        for item in agent.accountCatalog {
+            let g = item.resolvedGameCode
+            if let fpid = item.fpid, !fpid.isEmpty {
+                knownFPIDsByGame[g, default: []].insert(fpid)
+            }
+            if let uid = item.uid, uid > 0 {
+                knownUIDsByGame[g, default: []].insert(uid)
+            }
+        }
         let visibleApps = sharedModel.isHiddenAppUnlocked
             ? (sharedModel.apps + sharedModel.hiddenApps)
             : sharedModel.apps
 
-        var containers: [(folderName: String, url: URL, bundleId: String, isBound: Bool)] = []
+        var containers: [(folderName: String, url: URL, bundleId: String, gameCode: LCManagedGameCode?, isBound: Bool)] = []
         for app in visibleApps {
             let bid = app.bundleIdentifier
+            let gCode = LCGameRegistry.profile(forBundleIdentifier: bid)?.code
             for c in app.uiContainers {
                 containers.append((
                     folderName: c.folderName,
                     url: c.containerURL,
                     bundleId: bid,
+                    gameCode: gCode,
                     isBound: bindingStore.binding(for: c.folderName) != nil
                 ))
             }
@@ -1135,24 +1411,26 @@ struct LCAccountsView: View {
 
         localSnapshotTask = Task.detached(priority: .utility) {
             var nextProfiles: [String: LCLocalGamePrefsProfile] = [:]
-            var unmanaged = 0
+            var unmanagedByGame: [LCManagedGameCode: Int] = [:]
             for item in containers {
                 if Task.isCancelled { return }
                 if let prof = LCLocalGamePrefsProfile.read(from: item.url, bundleIdentifier: item.bundleId) {
                     nextProfiles[item.folderName] = prof
-                    let matchedInPool = (prof.fpid != nil && knownFPIDs.contains(prof.fpid!)) ||
-                        (prof.uid != nil && knownUIDs.contains(prof.uid!))
-                    if !item.isBound && !matchedInPool && prof.hasValidGameAccount {
-                        unmanaged += 1
+                    if let gCode = item.gameCode {
+                        let matchedInPool = (prof.fpid != nil && knownFPIDsByGame[gCode]?.contains(prof.fpid!) == true) ||
+                            (prof.uid != nil && knownUIDsByGame[gCode]?.contains(prof.uid!) == true)
+                        if !item.isBound && !matchedInPool && prof.hasValidGameAccount {
+                            unmanagedByGame[gCode, default: 0] += 1
+                        }
                     }
                 }
             }
             if Task.isCancelled { return }
             let finalProfiles = nextProfiles
-            let finalUnmanaged = unmanaged
+            let finalUnmanagedByGame = unmanagedByGame
             await MainActor.run {
                 localProfilesByContainer = finalProfiles
-                unmanagedGameContainerCount = finalUnmanaged
+                unmanagedCountByGame = finalUnmanagedByGame
             }
         }
     }
@@ -1393,18 +1671,31 @@ struct LCAccountsView: View {
     }
 
     private func countForFilter(_ tab: LCAccountFilterTab) -> Int {
-        agent.accountCatalog.filter { matchesFilter($0, tab: tab) }.count
+        gameScopedCatalog.filter { matchesFilter($0, tab: tab) }.count
     }
 
     private var filteredAccounts: [LCControlAccountCatalogItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return agent.accountCatalog.filter { item in
+        let langSearchMap = q.isEmpty ? [:] : LCControlKingdomItem.localizedSearchMap()
+        let kMap = selectedKingdomsById
+        return gameScopedCatalog.filter { item in
             guard matchesFilter(item, tab: selectedFilter) else { return false }
             guard !q.isEmpty else { return true }
             if item.accountId.lowercased().contains(q) { return true }
             if item.label.lowercased().contains(q) { return true }
             if let fpid = item.fpid?.lowercased(), fpid.contains(q) { return true }
-            if let kid = effectiveKingdomId(for: item), "k\(kid)".contains(q) || "#\(kid)".contains(q) || "\(kid)".contains(q) { return true }
+            if let kid = effectiveKingdomId(for: item) {
+                if "k\(kid)".contains(q) || "#\(kid)".contains(q) || "\(kid)".contains(q) { return true }
+                if let kMeta = kMap[kid] {
+                    if (kMeta.name ?? "").lowercased().contains(q) { return true }
+                    let resolvedKey = kMeta.resolvedLanguageKey
+                    if !resolvedKey.isEmpty && resolvedKey.lowercased().contains(q) { return true }
+                    let lookupKey = !resolvedKey.isEmpty ? resolvedKey : (kMeta.languageId == 1 ? "all" : "")
+                    if let pair = langSearchMap[lookupKey], pair.badge.contains(q) || pair.display.contains(q) {
+                        return true
+                    }
+                }
+            }
             if let uid = effectiveUID(for: item), "\(uid)".contains(q) { return true }
             if let lang = effectiveLanguage(for: item)?.lowercased(), lang.contains(q) { return true }
             if let dev = item.activeDeviceName?.lowercased(), dev.contains(q) { return true }
@@ -1415,9 +1706,12 @@ struct LCAccountsView: View {
 
     // MARK: - Network Actions
 
-    private func reloadCatalog(silent: Bool) async {
+    private func reloadCatalog(silent: Bool, forceKingdoms: Bool = false) async {
         do {
             try await agent.refreshAccountCatalog()
+            if forceKingdoms {
+                await agent.refreshKingdomCatalogIfNeeded(game: selectedGame, remoteVersion: nil, force: true)
+            }
         } catch {
             if !silent {
                 alertTitle = "lc.common.error".loc
@@ -1436,7 +1730,7 @@ struct LCAccountsView: View {
                let (appModel, _) = LCMaterialService.shared.findContainerAndApp(containerUUID: uuid) {
                 return appModel
             }
-            return LCMaterialService.shared.findAppModel(bundleIdentifier: "com.gof.global")
+            return LCMaterialService.shared.findAppModel(bundleIdentifier: item.resolvedBundleIdentifier)
         }()
         guard let targetApp, (targetApp.appInfo.isLocked || targetApp.appInfo.isHidden) else {
             return true
@@ -1869,6 +2163,7 @@ private struct LCAccountDetailSheet: View {
 // MARK: - Sheet for Importing Local Unmanaged Containers
 
 private struct LCRegisterLocalContainerSheet: View {
+    let initialGame: LCManagedGameCode
     @Binding var isPresented: Bool
     let onSuccess: (String) -> Void
 
@@ -1876,11 +2171,19 @@ private struct LCRegisterLocalContainerSheet: View {
     @ObservedObject private var agent = LCControlAgent.shared
     @EnvironmentObject private var sharedModel: SharedModel
 
+    @State private var filterAllGames: Bool = false
     @State private var customLabels: [String: String] = [:]
     @State private var uploadingUUID: String?
     @State private var errorText: String?
     @State private var entries: [LocalContainerEntry] = []
     @State private var isLoadingEntries: Bool = true
+
+    private var visibleEntries: [LocalContainerEntry] {
+        if filterAllGames {
+            return entries
+        }
+        return entries.filter { LCGameRegistry.profile(forBundleIdentifier: $0.bundleId)?.code == initialGame }
+    }
 
     private struct LocalContainerEntry: Identifiable {
         var id: String { containerFolderName }
@@ -1974,16 +2277,32 @@ private struct LCRegisterLocalContainerSheet: View {
                 }
 
                 Section {
+                    Picker("", selection: $filterAllGames) {
+                        Text(LCGameRegistry.profile(forGameCode: initialGame).localizationKey.loc).tag(false)
+                        Text("lc.accounts.import.filterAllGames".loc).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.vertical, 2)
+
                     if isLoadingEntries {
                         ProgressView()
                             .frame(maxWidth: .infinity, alignment: .center)
-                    } else if entries.isEmpty {
+                    } else if visibleEntries.isEmpty {
                         Text("lc.accounts.noLocalContainers".loc)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(entries) { entry in
+                        ForEach(visibleEntries) { entry in
                             VStack(alignment: .leading, spacing: 7) {
                                 HStack(spacing: 6) {
+                                    if let gp = LCGameRegistry.profile(forBundleIdentifier: entry.bundleId) {
+                                        Text(verbatim: gp.badgeCode)
+                                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(gp.code == .kingshot ? Color.orange.opacity(0.16) : Color.blue.opacity(0.14))
+                                            .foregroundStyle(gp.code == .kingshot ? Color.orange : Color.blue)
+                                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    }
                                     if let kid = entry.profile?.kingdomId, kid > 0 {
                                         Text(verbatim: "#\(kid)")
                                             .font(.system(size: 12, weight: .bold, design: .rounded))
@@ -2013,7 +2332,8 @@ private struct LCRegisterLocalContainerSheet: View {
                                                 .font(.system(.caption, design: .monospaced))
                                         }
                                         if let lv = prof.furnaceLv, lv > 0 {
-                                            Text("lc.accounts.furnaceBadge %lld".localizeWithFormat(Int64(lv)))
+                                            let badgeKey = LCGameRegistry.profile(forBundleIdentifier: entry.bundleId)?.cityLevelBadgeLocKey ?? "lc.accounts.furnaceBadge %lld"
+                                            Text(badgeKey.localizeWithFormat(Int64(lv)))
                                                 .font(.caption)
                                                 .foregroundStyle(.orange)
                                         }

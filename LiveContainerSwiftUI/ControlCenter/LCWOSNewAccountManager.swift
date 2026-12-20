@@ -2,9 +2,10 @@
 //  LCWOSNewAccountManager.swift
 //  LiveContainerSwiftUI
 //
-//  Manages the dedicated WOS ("com.gof.global") new-account creation flow from the Apps tab:
-//  prepares an isolated empty container keeping static hot-update assets, persists session state
-//  across app termination, refreshes local game profile, and uploads to Control Center.
+//  Manages isolated new-account creation flows from the Apps tab for every managed game
+//  (Whiteout Survival & Kingshot): prepares an isolated empty container keeping static hot-update
+//  assets, persists per-game session state across app termination, refreshes local game profiles,
+//  and uploads new accounts to Control Center.
 //
 
 import Combine
@@ -16,32 +17,70 @@ struct LCWOSNewAccountSession: Codable, Equatable {
     var containerName: String
     var keychainGroupId: Int
     var createdAtUnix: Int64
+    var bundleIdentifier: String? = nil
+
+    var resolvedBundleIdentifier: String {
+        if let bid = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+            return bid
+        }
+        return LCGameRegistry.wos.bundleIdentifier
+    }
 }
 
 @MainActor
 final class LCWOSNewAccountManager: ObservableObject {
     static let shared = LCWOSNewAccountManager()
-    nonisolated static let wosBundleIdentifier = "com.gof.global"
+    nonisolated static let wosBundleIdentifier = LCGameRegistry.wos.bundleIdentifier
 
-    @Published private(set) var activeSession: LCWOSNewAccountSession? = nil
-    @Published private(set) var profile: LCLocalGamePrefsProfile? = nil
-    @Published private(set) var isPreparing: Bool = false
-    @Published private(set) var isUploading: Bool = false
-    @Published private(set) var isRefreshingProfile: Bool = false
-    @Published private(set) var isRunning: Bool = false
+    @Published private(set) var sessionsByBundle: [String: LCWOSNewAccountSession] = [:]
+    @Published private(set) var profilesByBundle: [String: LCLocalGamePrefsProfile] = [:]
+    @Published private(set) var preparingBundles: Set<String> = []
+    @Published private(set) var uploadingBundles: Set<String> = []
+    @Published private(set) var refreshingBundles: Set<String> = []
+    @Published private(set) var runningBundles: Set<String> = []
     @Published var errorMessage: String? = nil
     @Published var successMessage: String? = nil
 
     private let bindingStore = LCControlBindingStore.shared
     private var cancellables = Set<AnyCancellable>()
 
-    private var sessionFileURL: URL {
+    private var sessionsFileURL: URL {
+        LCPath.lcGroupDocPath.appendingPathComponent("managed_new_account_sessions.json")
+    }
+
+    private var legacySessionFileURL: URL {
         LCPath.lcGroupDocPath.appendingPathComponent("wos_new_account_session.json")
     }
 
     private init() {
-        loadSessionFromDisk()
+        loadSessionsFromDisk()
         setupObservers()
+    }
+
+    // MARK: - Per-Game Query Helpers
+
+    func session(for bundleIdentifier: String) -> LCWOSNewAccountSession? {
+        sessionsByBundle[bundleIdentifier]
+    }
+
+    func profile(for bundleIdentifier: String) -> LCLocalGamePrefsProfile? {
+        profilesByBundle[bundleIdentifier]
+    }
+
+    func isPreparing(for bundleIdentifier: String) -> Bool {
+        preparingBundles.contains(bundleIdentifier)
+    }
+
+    func isUploading(for bundleIdentifier: String) -> Bool {
+        uploadingBundles.contains(bundleIdentifier)
+    }
+
+    func isRefreshingProfile(for bundleIdentifier: String) -> Bool {
+        refreshingBundles.contains(bundleIdentifier)
+    }
+
+    func isRunning(for bundleIdentifier: String) -> Bool {
+        runningBundles.contains(bundleIdentifier)
     }
 
     private func setupObservers() {
@@ -49,9 +88,10 @@ final class LCWOSNewAccountManager: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] note in
                 guard let self,
-                      let uuid = note.userInfo?["containerUUID"] as? String,
-                      uuid == self.activeSession?.containerUUID else { return }
-                self.isRunning = true
+                      let uuid = note.userInfo?["containerUUID"] as? String else { return }
+                for (bid, session) in self.sessionsByBundle where session.containerUUID == uuid {
+                    self.runningBundles.insert(bid)
+                }
             }
             .store(in: &cancellables)
 
@@ -59,12 +99,19 @@ final class LCWOSNewAccountManager: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] note in
                 guard let self,
-                      let uuid = note.userInfo?["containerUUID"] as? String,
-                      uuid == self.activeSession?.containerUUID else { return }
-                self.isRunning = false
+                      let uuid = note.userInfo?["containerUUID"] as? String else { return }
+                let matchedBids = self.sessionsByBundle.compactMap { (bid, session) in
+                    session.containerUUID == uuid ? bid : nil
+                }
+                guard !matchedBids.isEmpty else { return }
+                for bid in matchedBids {
+                    self.runningBundles.remove(bid)
+                }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    await self?.refreshActiveProfile()
+                    for bid in matchedBids {
+                        await self?.refreshActiveProfile(for: bid)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -73,7 +120,10 @@ final class LCWOSNewAccountManager: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    await self?.refreshActiveProfile()
+                    guard let self else { return }
+                    for bid in Array(self.sessionsByBundle.keys) {
+                        await self.refreshActiveProfile(for: bid)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -81,31 +131,34 @@ final class LCWOSNewAccountManager: ObservableObject {
         bindingStore.$bindingsByContainer
             .receive(on: RunLoop.main)
             .sink { [weak self] bindings in
-                guard let self, let session = self.activeSession else { return }
-                if bindings[session.containerUUID] != nil {
-                    self.clearSession()
+                guard let self else { return }
+                for (bid, session) in self.sessionsByBundle {
+                    if bindings[session.containerUUID] != nil {
+                        self.clearSession(for: bid)
+                    }
                 }
             }
             .store(in: &cancellables)
     }
 
-    func restoreOrDetectSession(for wosApp: LCAppModel?) {
-        guard let wosApp else { return }
-        if let current = activeSession {
-            let existsInApp = wosApp.uiContainers.contains(where: { $0.folderName == current.containerUUID })
+    func restoreOrDetectSession(for appModel: LCAppModel?) {
+        guard let appModel else { return }
+        let bundleId = appModel.bundleIdentifier
+        if let current = sessionsByBundle[bundleId] {
+            let existsInApp = appModel.uiContainers.contains(where: { $0.folderName == current.containerUUID })
             let alreadyBound = bindingStore.binding(for: current.containerUUID) != nil
             if !existsInApp || alreadyBound {
-                clearSession()
+                clearSession(for: bundleId)
             } else {
-                updateRunningFlag(for: current.containerUUID)
-                Task { await refreshProfile(for: wosApp) }
+                updateRunningFlag(for: current.containerUUID, bundleIdentifier: bundleId)
+                Task { await refreshProfile(for: appModel) }
                 return
             }
         }
 
         // Fallback detection if the app was killed before session recovery or left a NewAcc-g* container active/populated.
         let descriptors = LCMaterialService.shared.collectAllKnownDescriptors()
-        let candidates = wosApp.uiContainers.filter { container in
+        let candidates = appModel.uiContainers.filter { container in
             container.reloadInfoPlist()
             guard container.name.hasPrefix("NewAcc-g") else { return false }
             guard bindingStore.binding(for: container.folderName) == nil else { return false }
@@ -133,55 +186,67 @@ final class LCWOSNewAccountManager: ObservableObject {
             for item in snapshot {
                 let prof = await LCMaterialService.shared.readGameProfile(
                     containerURL: item.url,
-                    bundleIdentifier: Self.wosBundleIdentifier
+                    bundleIdentifier: bundleId
                 )
                 if item.running || prof?.hasValidGameAccount == true {
                     matched = (item.uuid, item.name, item.gid, prof, item.running)
                     break
                 }
             }
-            guard let matched, self.activeSession == nil else { return }
+            guard let matched, self.sessionsByBundle[bundleId] == nil else { return }
             guard self.bindingStore.binding(for: matched.uuid) == nil else { return }
             let restored = LCWOSNewAccountSession(
                 containerUUID: matched.uuid,
                 containerName: matched.name,
                 keychainGroupId: matched.gid,
-                createdAtUnix: Int64(Date().timeIntervalSince1970)
+                createdAtUnix: Int64(Date().timeIntervalSince1970),
+                bundleIdentifier: bundleId
             )
-            self.setSession(restored)
-            self.profile = matched.prof
-            self.isRunning = matched.running
+            self.setSession(restored, for: bundleId)
+            if let prof = matched.prof {
+                self.profilesByBundle[bundleId] = prof
+            }
+            if matched.running {
+                self.runningBundles.insert(bundleId)
+            } else {
+                self.runningBundles.remove(bundleId)
+            }
         }
     }
 
-    func startCreateNewAccount(for wosApp: LCAppModel) async {
-        guard !isPreparing, !isUploading else { return }
-        guard await ensureAppUnlocked(wosApp) else { return }
+    func startCreateNewAccount(for appModel: LCAppModel) async {
+        let bundleId = appModel.bundleIdentifier
+        guard !preparingBundles.contains(bundleId), !uploadingBundles.contains(bundleId) else { return }
+        guard await ensureAppUnlocked(appModel) else { return }
 
-        isPreparing = true
-        defer { isPreparing = false }
+        preparingBundles.insert(bundleId)
+        defer { preparingBundles.remove(bundleId) }
 
         do {
-            let prepared = try await LCMaterialService.shared.prepareEmptyContainerForNewAccount(for: wosApp)
+            let prepared = try await LCMaterialService.shared.prepareEmptyContainerForNewAccount(for: appModel)
             let session = LCWOSNewAccountSession(
                 containerUUID: prepared.containerUUID,
                 containerName: prepared.containerName,
                 keychainGroupId: prepared.keychainGroupId,
-                createdAtUnix: Int64(Date().timeIntervalSince1970)
+                createdAtUnix: Int64(Date().timeIntervalSince1970),
+                bundleIdentifier: bundleId
             )
             // Persist BEFORE launching the game so single-process / crash exits restore into the expanded panel.
-            setSession(session)
-            profile = nil
-            try await launchContainer(wosApp: wosApp, containerUUID: prepared.containerUUID)
-            updateRunningFlag(for: prepared.containerUUID)
+            setSession(session, for: bundleId)
+            profilesByBundle.removeValue(forKey: bundleId)
+            try await launchContainer(appModel: appModel, containerUUID: prepared.containerUUID)
+            updateRunningFlag(for: prepared.containerUUID, bundleIdentifier: bundleId)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    func reopenSessionGame(for wosApp: LCAppModel) async {
-        guard let session = activeSession, !isPreparing, !isUploading else { return }
-        guard await ensureAppUnlocked(wosApp) else { return }
+    func reopenSessionGame(for appModel: LCAppModel) async {
+        let bundleId = appModel.bundleIdentifier
+        guard let session = sessionsByBundle[bundleId],
+              !preparingBundles.contains(bundleId),
+              !uploadingBundles.contains(bundleId) else { return }
+        guard await ensureAppUnlocked(appModel) else { return }
 
         if #available(iOS 16.0, *), MultitaskManager.isUsing(container: session.containerUUID) {
             var found = false
@@ -192,55 +257,61 @@ final class LCWOSNewAccountManager: ObservableObject {
                 found = MultitaskDockManager.shared.bringMultitaskViewToFront(uuid: session.containerUUID)
             }
             if found {
-                isRunning = true
+                runningBundles.insert(bundleId)
                 return
             }
         }
 
         do {
-            try await launchContainer(wosApp: wosApp, containerUUID: session.containerUUID)
-            updateRunningFlag(for: session.containerUUID)
+            try await launchContainer(appModel: appModel, containerUUID: session.containerUUID)
+            updateRunningFlag(for: session.containerUUID, bundleIdentifier: bundleId)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    func refreshProfile(for wosApp: LCAppModel) async {
-        guard let session = activeSession else { return }
-        guard let container = wosApp.uiContainers.first(where: { $0.folderName == session.containerUUID }) else {
-            clearSession()
+    func refreshProfile(for appModel: LCAppModel) async {
+        let bundleId = appModel.bundleIdentifier
+        guard let session = sessionsByBundle[bundleId] else { return }
+        guard let container = appModel.uiContainers.first(where: { $0.folderName == session.containerUUID }) else {
+            clearSession(for: bundleId)
             return
         }
-        updateRunningFlag(for: session.containerUUID)
-        isRefreshingProfile = true
-        defer { isRefreshingProfile = false }
+        updateRunningFlag(for: session.containerUUID, bundleIdentifier: bundleId)
+        refreshingBundles.insert(bundleId)
+        defer { refreshingBundles.remove(bundleId) }
 
         let prof = await LCMaterialService.shared.readGameProfile(
             containerURL: container.containerURL,
-            bundleIdentifier: wosApp.bundleIdentifier
+            bundleIdentifier: bundleId
         )
-        if activeSession?.containerUUID == session.containerUUID {
-            profile = prof
+        if sessionsByBundle[bundleId]?.containerUUID == session.containerUUID {
+            if let prof {
+                profilesByBundle[bundleId] = prof
+            } else {
+                profilesByBundle.removeValue(forKey: bundleId)
+            }
         }
     }
 
-    func refreshActiveProfile() async {
-        guard let wosApp = LCMaterialService.shared.findAppModel(bundleIdentifier: Self.wosBundleIdentifier) else {
+    func refreshActiveProfile(for bundleIdentifier: String = LCGameRegistry.wos.bundleIdentifier) async {
+        guard let appModel = LCMaterialService.shared.findAppModel(bundleIdentifier: bundleIdentifier) else {
             return
         }
-        await refreshProfile(for: wosApp)
+        await refreshProfile(for: appModel)
     }
 
-    func uploadActiveAccount(for wosApp: LCAppModel, customLabel: String?) async {
-        guard let session = activeSession, !isUploading else { return }
+    func uploadActiveAccount(for appModel: LCAppModel, customLabel: String?) async {
+        let bundleId = appModel.bundleIdentifier
+        guard let session = sessionsByBundle[bundleId], !uploadingBundles.contains(bundleId) else { return }
         guard bindingStore.isConfigured else {
             errorMessage = "lc.accounts.error.notConfigured".loc
             return
         }
-        guard await ensureAppUnlocked(wosApp) else { return }
+        guard await ensureAppUnlocked(appModel) else { return }
 
-        isUploading = true
-        defer { isUploading = false }
+        uploadingBundles.insert(bundleId)
+        defer { uploadingBundles.remove(bundleId) }
 
         if MultitaskManager.isUsing(container: session.containerUUID) {
             let stopped = await MultitaskManager.terminateContainer(session.containerUUID, graceSeconds: 0.5)
@@ -248,7 +319,7 @@ final class LCWOSNewAccountManager: ObservableObject {
                 errorMessage = "lc.control.error.stopTimeout".loc
                 return
             }
-            isRunning = false
+            runningBundles.remove(bundleId)
             // Allow cfprefsd and Keychain daemon 500ms to flush writes after child exit.
             try? await Task.sleep(nanoseconds: 500_000_000)
         } else if LCSharedUtils.getContainerUsingLCScheme(withFolderName: session.containerUUID) != nil {
@@ -256,19 +327,20 @@ final class LCWOSNewAccountManager: ObservableObject {
             return
         }
 
-        await refreshProfile(for: wosApp)
+        await refreshProfile(for: appModel)
+        let currentProfile = profilesByBundle[bundleId]
 
         let trimmed = (customLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveLabel: String
         if !trimmed.isEmpty {
             effectiveLabel = trimmed
-        } else if let uid = profile?.uid, uid > 0 {
-            if let kid = profile?.kingdomId, kid > 0 {
+        } else if let uid = currentProfile?.uid, uid > 0 {
+            if let kid = currentProfile?.kingdomId, kid > 0 {
                 effectiveLabel = "#\(kid) UID \(uid)"
             } else {
                 effectiveLabel = "UID \(uid)"
             }
-        } else if let kid = profile?.kingdomId, kid > 0 {
+        } else if let kid = currentProfile?.kingdomId, kid > 0 {
             effectiveLabel = "#\(kid)"
         } else {
             effectiveLabel = session.containerName
@@ -279,22 +351,23 @@ final class LCWOSNewAccountManager: ObservableObject {
                 containerUUID: session.containerUUID,
                 customLabel: effectiveLabel
             )
-            clearSession()
+            clearSession(for: bundleId)
             successMessage = "lc.wos.newAccount.uploadSuccess %lld".localizeWithFormat(backupId)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    func discardActiveSession(for wosApp: LCAppModel) async {
-        guard let session = activeSession, !isUploading else { return }
+    func discardActiveSession(for appModel: LCAppModel) async {
+        let bundleId = appModel.bundleIdentifier
+        guard let session = sessionsByBundle[bundleId], !uploadingBundles.contains(bundleId) else { return }
         if MultitaskManager.isUsing(container: session.containerUUID) {
             let stopped = await MultitaskManager.terminateContainer(session.containerUUID, graceSeconds: 0.5)
             guard stopped else {
                 errorMessage = "lc.control.error.stopTimeout".loc
                 return
             }
-            isRunning = false
+            runningBundles.remove(bundleId)
             try? await Task.sleep(nanoseconds: 300_000_000)
         } else if LCSharedUtils.getContainerUsingLCScheme(withFolderName: session.containerUUID) != nil {
             errorMessage = "lc.wos.newAccount.runningInOtherLC".loc
@@ -304,9 +377,9 @@ final class LCWOSNewAccountManager: ObservableObject {
         do {
             try await LCMaterialService.shared.resetUnusedNewAccountContainer(
                 containerUUID: session.containerUUID,
-                appModel: wosApp
+                appModel: appModel
             )
-            clearSession()
+            clearSession(for: bundleId)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -314,8 +387,8 @@ final class LCWOSNewAccountManager: ObservableObject {
 
     // MARK: - Private Helpers
 
-    private func ensureAppUnlocked(_ wosApp: LCAppModel) async -> Bool {
-        if (wosApp.appInfo.isLocked || wosApp.appInfo.isHidden) && !DataManager.shared.model.isHiddenAppUnlocked {
+    private func ensureAppUnlocked(_ appModel: LCAppModel) async -> Bool {
+        if (appModel.appInfo.isLocked || appModel.appInfo.isHidden) && !DataManager.shared.model.isHiddenAppUnlocked {
             do {
                 return try await LCUtils.authenticateUser()
             } catch {
@@ -326,12 +399,12 @@ final class LCWOSNewAccountManager: ObservableObject {
         return true
     }
 
-    private func launchContainer(wosApp: LCAppModel, containerUUID: String) async throws {
+    private func launchContainer(appModel: LCAppModel, containerUUID: String) async throws {
         if LCUtils.liveProcessBundleIdentifier() != nil {
             UserDefaults.standard.set(true, forKey: "LCTransientLaunchMaximized")
-            try await wosApp.runApp(multitask: true, containerFolderName: containerUUID)
+            try await appModel.runApp(multitask: true, containerFolderName: containerUUID)
         } else {
-            try await wosApp.runApp(multitask: nil, containerFolderName: containerUUID)
+            try await appModel.runApp(multitask: nil, containerFolderName: containerUUID)
         }
     }
 
@@ -340,40 +413,71 @@ final class LCWOSNewAccountManager: ObservableObject {
             LCSharedUtils.getContainerUsingLCScheme(withFolderName: containerUUID) != nil
     }
 
-    private func updateRunningFlag(for containerUUID: String) {
-        isRunning = isContainerRunning(containerUUID)
+    private func updateRunningFlag(for containerUUID: String, bundleIdentifier: String) {
+        if isContainerRunning(containerUUID) {
+            runningBundles.insert(bundleIdentifier)
+        } else {
+            runningBundles.remove(bundleIdentifier)
+        }
     }
 
-    private func setSession(_ session: LCWOSNewAccountSession) {
-        activeSession = session
-        saveSessionToDisk(session)
+    private func setSession(_ session: LCWOSNewAccountSession, for bundleIdentifier: String) {
+        var copy = session
+        copy.bundleIdentifier = bundleIdentifier
+        sessionsByBundle[bundleIdentifier] = copy
+        saveSessionsToDisk()
     }
 
-    private func clearSession() {
-        let clearedUUID = activeSession?.containerUUID
-        activeSession = nil
-        profile = nil
-        isRunning = false
-        try? FileManager.default.removeItem(at: sessionFileURL)
-        if let clearedUUID {
+    private func clearSession(for bundleIdentifier: String) {
+        let clearedUUID = sessionsByBundle.removeValue(forKey: bundleIdentifier)?.containerUUID
+        profilesByBundle.removeValue(forKey: bundleIdentifier)
+        runningBundles.remove(bundleIdentifier)
+        saveSessionsToDisk()
+        if let clearedUUID,
+           LCGameRegistry.profile(forBundleIdentifier: bundleIdentifier)?.supportsGiftRedeem == true {
             LCWOSGiftRedeemController.shared.clearRecord(for: clearedUUID)
         }
     }
 
-    private func loadSessionFromDisk() {
-        guard let data = try? Data(contentsOf: sessionFileURL),
-              let decoded = try? JSONDecoder().decode(LCWOSNewAccountSession.self, from: data) else {
+    private func loadSessionsFromDisk() {
+        if let data = try? Data(contentsOf: sessionsFileURL),
+           let decoded = try? JSONDecoder().decode([String: LCWOSNewAccountSession].self, from: data) {
+            var normalized: [String: LCWOSNewAccountSession] = [:]
+            for (key, var s) in decoded {
+                let bid = s.bundleIdentifier?.isEmpty == false ? s.bundleIdentifier! : key
+                s.bundleIdentifier = bid
+                normalized[bid] = s
+                if isContainerRunning(s.containerUUID) {
+                    runningBundles.insert(bid)
+                }
+            }
+            sessionsByBundle = normalized
             return
         }
-        activeSession = decoded
-        updateRunningFlag(for: decoded.containerUUID)
+
+        // Migrate legacy single-game WOS session file transparently.
+        if let data = try? Data(contentsOf: legacySessionFileURL),
+           var decoded = try? JSONDecoder().decode(LCWOSNewAccountSession.self, from: data) {
+            let bid = decoded.resolvedBundleIdentifier
+            decoded.bundleIdentifier = bid
+            sessionsByBundle = [bid: decoded]
+            if isContainerRunning(decoded.containerUUID) {
+                runningBundles.insert(bid)
+            }
+            saveSessionsToDisk()
+            try? FileManager.default.removeItem(at: legacySessionFileURL)
+        }
     }
 
-    private func saveSessionToDisk(_ session: LCWOSNewAccountSession) {
-        let dir = sessionFileURL.deletingLastPathComponent()
+    private func saveSessionsToDisk() {
+        let dir = sessionsFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(session) {
-            try? data.write(to: sessionFileURL, options: .atomic)
+        if sessionsByBundle.isEmpty {
+            try? FileManager.default.removeItem(at: sessionsFileURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(sessionsByBundle) {
+            try? data.write(to: sessionsFileURL, options: .atomic)
         }
     }
 }

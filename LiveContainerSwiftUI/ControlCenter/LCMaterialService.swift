@@ -152,7 +152,7 @@ private actor LCMaterialIOActor {
                 try plistData.write(to: containerURL.appendingPathComponent("LCContainerInfo.plist"), options: .atomic)
 
                 if let donorDocsURL {
-                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL)
+                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL, bundleIdentifier: targetBundleId)
                 }
 
                 let report = try LCKeychainStore.shared.importArchive(
@@ -226,7 +226,8 @@ private actor LCMaterialIOActor {
                 if shouldScrubIdentity {
                     try Self.stageScrubbedIdentity(
                         containerURL: containerURL,
-                        stagingURL: stagingURL
+                        stagingURL: stagingURL,
+                        bundleIdentifier: targetBundleId
                     )
                     didStageFiles = true
 
@@ -333,7 +334,7 @@ private actor LCMaterialIOActor {
         }
     }
 
-    private static func stageScrubbedIdentity(containerURL: URL, stagingURL: URL) throws {
+    private static func stageScrubbedIdentity(containerURL: URL, stagingURL: URL, bundleIdentifier: String? = nil) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: containerURL.path) else { return }
 
@@ -354,7 +355,7 @@ private actor LCMaterialIOActor {
         if fm.fileExists(atPath: docsURL.path) {
             let docEntries = try fm.contentsOfDirectory(atPath: docsURL.path)
             for name in docEntries {
-                let keep = (name == "data") || name.hasPrefix("patch_") || name.hasPrefix("split_")
+                let keep = LCGameRegistry.isStaticAssetEntry(name: name, bundleIdentifier: bundleIdentifier)
                 if !keep {
                     try fm.moveItem(
                         at: docsURL.appendingPathComponent(name),
@@ -399,14 +400,14 @@ private actor LCMaterialIOActor {
         try? fm.removeItem(at: stagingURL)
     }
 
-    private static func cloneStaticAssets(fromDocs srcDocs: URL, toContainer destContainer: URL) throws {
+    private static func cloneStaticAssets(fromDocs srcDocs: URL, toContainer destContainer: URL, bundleIdentifier: String? = nil) throws {
         let fm = FileManager.default
         let dstDocs = destContainer.appendingPathComponent("Documents", isDirectory: true)
         try fm.createDirectory(at: dstDocs, withIntermediateDirectories: true)
 
         let entries = try fm.contentsOfDirectory(atPath: srcDocs.path)
         for name in entries {
-            let isStatic = (name == "data") || name.hasPrefix("patch_") || name.hasPrefix("split_")
+            let isStatic = LCGameRegistry.isStaticAssetEntry(name: name, bundleIdentifier: bundleIdentifier)
             guard isStatic else { continue }
             let srcItem = srcDocs.appendingPathComponent(name)
             let dstItem = dstDocs.appendingPathComponent(name)
@@ -466,11 +467,11 @@ private actor LCMaterialIOActor {
             )
 
             do {
-                try Self.stageScrubbedIdentity(containerURL: containerURL, stagingURL: stagingURL)
+                try Self.stageScrubbedIdentity(containerURL: containerURL, stagingURL: stagingURL, bundleIdentifier: targetBundleId)
                 didStageFiles = true
 
                 if let donorDocsURL {
-                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL)
+                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL, bundleIdentifier: targetBundleId)
                 }
 
                 didDeleteKeychain = true
@@ -547,7 +548,7 @@ private actor LCMaterialIOActor {
                 try fm.createDirectory(at: containerURL.appendingPathComponent("tmp", isDirectory: true), withIntermediateDirectories: true)
 
                 if let donorDocsURL {
-                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL)
+                    try Self.cloneStaticAssets(fromDocs: donorDocsURL, toContainer: containerURL, bundleIdentifier: targetBundleId)
                 }
 
                 _ = try LCKeychainStore.shared.deleteForContainer(
@@ -647,12 +648,21 @@ final class LCMaterialService {
         targetContainerUUID: String?,
         newContainerName: String?,
         incomingAccountId: String? = nil,
+        expectedAppIdentifier: String? = nil,
         catalogSnapshot: [LCControlAccountCatalogItem] = [],
         allowHotSlotReuse: Bool = true,
         scrubIdentityBeforeImport: Bool = false
     ) async throws -> LCRestoreKeychainOutcome {
         let archive = try await ioActor.decodeArchive(lckcData)
-        let targetBundleId = (archive.appIdentifier?.isEmpty == false) ? archive.appIdentifier! : "com.gof.global"
+        let targetBundleId: String = {
+            if let archived = archive.appIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !archived.isEmpty {
+                return archived
+            }
+            if let expected = expectedAppIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+                return expected
+            }
+            return LCGameRegistry.wos.bundleIdentifier
+        }()
         let trimmedNewName = (newContainerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         enum RestorePlan {
