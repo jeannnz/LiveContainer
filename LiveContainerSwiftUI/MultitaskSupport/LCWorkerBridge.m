@@ -9,8 +9,21 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <objc/message.h>
 #import <signal.h>
+#import <spawn.h>
+#import <sys/wait.h>
+#import <unistd.h>
+
+extern char **environ;
+
+#ifndef POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE
+#define POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE 1
+#endif
+extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t * __restrict, uid_t, uint32_t);
+extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t * __restrict, uid_t);
+extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t * __restrict, gid_t);
 
 typedef void (*BKSTerminateFn)(NSString *bundleID, int reasonID, BOOL reportOtherClients, NSString *description);
 typedef BOOL (*LSOpenBoolURLFn)(id, SEL, NSURL *, NSDictionary *);
@@ -187,6 +200,54 @@ static void *LCBackBoardServicesHandle(void) {
         }
     }
     return issued;
+}
+
++ (BOOL)hasRootJITHelper {
+    NSString *helperPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"wos-jit-helper"];
+    return access(helperPath.fileSystemRepresentation, X_OK) == 0;
+}
+
++ (int32_t)enableJITForPID:(int32_t)pid {
+    if (pid <= 1) {
+        return -EINVAL;
+    }
+    NSString *helperPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"wos-jit-helper"];
+    const char *execPath = helperPath.fileSystemRepresentation;
+    if (!execPath || access(execPath, X_OK) != 0) {
+        NSLog(@"[LCWorker] wos-jit-helper missing or not executable: %@", helperPath);
+        return -ENOENT;
+    }
+
+    char pidStr[32];
+    snprintf(pidStr, sizeof(pidStr), "%d", pid);
+    char *argv[] = { (char *)execPath, pidStr, NULL };
+
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        return -errno;
+    }
+    posix_spawnattr_set_persona_np(&attr, 99, POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE);
+    posix_spawnattr_set_persona_uid_np(&attr, 0);
+    posix_spawnattr_set_persona_gid_np(&attr, 0);
+
+    pid_t childPid = 0;
+    int spawnErr = posix_spawn(&childPid, execPath, NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    if (spawnErr != 0) {
+        NSLog(@"[LCWorker] wos-jit-helper spawn failed targetPid=%d err=%d", pid, spawnErr);
+        return -spawnErr;
+    }
+
+    int status = 0;
+    while (waitpid(childPid, &status, 0) < 0 && errno == EINTR) {}
+    int32_t rc = -1;
+    if (WIFEXITED(status)) {
+        rc = (int32_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        rc = (int32_t)(128 + WTERMSIG(status));
+    }
+    NSLog(@"[LCWorker] wos-jit-helper targetPid=%d rc=%d", pid, rc);
+    return rc;
 }
 
 + (void)bringHostToForeground {

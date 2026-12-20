@@ -13,9 +13,7 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks/Tweaks.h"
@@ -101,38 +99,6 @@ static BOOL checkJITEnabled() {
     int flags;
     csops(getpid(), 0, &flags, sizeof(flags));
     return (flags & CS_DEBUGGED) != 0;
-#endif
-}
-
-static BOOL LCTryEnableSelfJITForWorker(int *outExitCode) {
-#if TARGET_OS_MACCATALYST || TARGET_OS_SIMULATOR
-    if (outExitCode) *outExitCode = 0;
-    return YES;
-#else
-    const char *execPath = NSBundle.mainBundle.executablePath.fileSystemRepresentation;
-    if (!execPath) {
-        if (outExitCode) *outExitCode = -ENOENT;
-        return NO;
-    }
-    char *childArgv[] = { (char *)execPath, (char *)"--lc-enable-jit", NULL };
-    pid_t childPid = 0;
-    int spawnErr = posix_spawn(&childPid, execPath, NULL, NULL, childArgv, environ);
-    if (spawnErr != 0) {
-        if (outExitCode) *outExitCode = -spawnErr;
-        return NO;
-    }
-    int status = 0;
-    while (waitpid(childPid, &status, 0) < 0 && errno == EINTR) {}
-    if (outExitCode) {
-        if (WIFEXITED(status)) {
-            *outExitCode = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            *outExitCode = 128 + WTERMSIG(status);
-        } else {
-            *outExitCode = -1;
-        }
-    }
-    return checkJITEnabled();
 #endif
 }
 
@@ -980,15 +946,30 @@ int LiveContainerMain(int argc, char *argv[]) {
             lcLaunchURL = launchUrl;
             [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
         }
-        if (isWorkerLC && [LCSharedUtils isTrollStoreInstalled] && ![LCSharedUtils certificatePassword].length && !checkJITEnabled()) {
-            int selfJITExit = -1;
-            BOOL selfJITOK = LCTryEnableSelfJITForWorker(&selfJITExit);
-            NSLog(@"[LCBootstrap] Worker self-JIT result=%d exit=%d jitNow=%d ticket=%@", selfJITOK ? 1 : 0, selfJITExit, checkJITEnabled() ? 1 : 0, consumedControlTicket ?: @"");
-            if (!checkJITEnabled()) {
-                if (consumedControlTicket.length > 0) {
-                    [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCLaunchWorkerSelfJITFailed"];
-                    [lcSharedDefaults synchronize];
+        if (isWorkerLC && [LCSharedUtils isTrollStoreInstalled] && ![LCSharedUtils certificatePassword].length && !checkJITEnabled() && consumedControlTicket.length > 0) {
+            [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCWorkerWaitingJITTicket"];
+            [lcSharedDefaults setInteger:getpid() forKey:@"LCWorkerWaitingJITPID"];
+            [lcSharedDefaults synchronize];
+            NSLog(@"[LCBootstrap] Worker pid=%d waiting for host JIT helper ticket=%@", getpid(), consumedControlTicket);
+
+            for (int i = 0; i < 120; i++) {
+                if (checkJITEnabled()) {
+                    break;
                 }
+                if ([[lcSharedDefaults stringForKey:@"LCWorkerJITHelperAborted"] isEqualToString:consumedControlTicket]) {
+                    break;
+                }
+                usleep(25000);
+            }
+
+            [lcSharedDefaults removeObjectForKey:@"LCWorkerWaitingJITPID"];
+            [lcSharedDefaults removeObjectForKey:@"LCWorkerWaitingJITTicket"];
+            [lcSharedDefaults synchronize];
+            NSLog(@"[LCBootstrap] Worker pid=%d JIT wait finished jitNow=%d", getpid(), checkJITEnabled() ? 1 : 0);
+
+            if (!checkJITEnabled()) {
+                [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCLaunchWorkerSelfJITFailed"];
+                [lcSharedDefaults synchronize];
                 return 0;
             }
         }
