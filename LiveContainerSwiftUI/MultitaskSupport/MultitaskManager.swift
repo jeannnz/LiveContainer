@@ -109,32 +109,38 @@ private final class WeakAppSceneBox {
 
     @objc class func isUsing(container: String) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return usingMultitaskContainers.contains(container)
+        let activeLocal = usingMultitaskContainers.contains(container)
+        lock.unlock()
+        return activeLocal || LCWorkerRuntime.shared.isUsing(container: container)
     }
 
     @objc class func isMultitasking() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return !usingMultitaskContainers.isEmpty
+        let hasLocal = !usingMultitaskContainers.isEmpty
+        lock.unlock()
+        return hasLocal || LCWorkerRuntime.shared.hasActiveWorkerSessions
     }
 
     static func runningPID(for container: String) -> Int32 {
         lock.lock()
-        defer { lock.unlock() }
         if let box = activeSceneControllers[container] {
+            lock.unlock()
             if #available(iOS 16.0, *), let vc = box.controller as? AppSceneViewController, vc.isAppRunning {
                 return vc.pid
             }
             return box.pid
         }
-        return 0
+        lock.unlock()
+        return LCWorkerRuntime.shared.runningPID(for: container)
     }
 
     @MainActor
     static func terminateContainer(_ container: String, graceSeconds: TimeInterval = 0.5) async -> Bool {
+        if LCWorkerRuntime.shared.isUsing(container: container) {
+            return await LCWorkerRuntime.shared.terminate(containerUUID: container, graceSeconds: graceSeconds)
+        }
         guard #available(iOS 16.0, *) else {
-            return !isUsing(container: container)
+            return await LCWorkerRuntime.shared.terminate(containerUUID: container, graceSeconds: graceSeconds)
         }
         let controller: AppSceneViewController? = {
             lock.lock()

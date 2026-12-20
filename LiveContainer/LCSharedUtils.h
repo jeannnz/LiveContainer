@@ -18,4 +18,8 @@
 + (NSArray<NSString*>*)lcUnorderedUrlSchemes;
 + (NSArray<NSString*>*)lcUrlSchemes;
 + (BOOL)isManagedControlContainer:(NSString*)folderName;
++ (BOOL)isTrollStoreInstalled;
++ (BOOL)isWorkerProcess;
++ (int32_t)runningPIDForContainerFolderName:(NSString*)folderName;
++ (void)clearContainerLockForFolderName:(NSString*)folderName;
 @end

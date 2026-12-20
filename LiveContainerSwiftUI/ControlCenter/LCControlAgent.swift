@@ -352,7 +352,7 @@ final class LCControlAgent: ObservableObject {
         let machine = store.hardwareModelIdentifier
         let lcVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
         let teamId = LCSharedUtils.teamIdentifier() ?? ""
-        let lpReady = LCUtils.liveProcessBundleIdentifier() != nil
+        let lpReady = (LCUtils.liveProcessBundleIdentifier() != nil) || LCWorkerRuntime.shared.hasAvailableWorker
 
         var snapshots: [LCControlContainerSnapshot] = []
         let allApps = DataManager.shared.model.apps + DataManager.shared.model.hiddenApps

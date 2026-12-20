@@ -74,8 +74,11 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
         Task {
             await Self.initMiscellaneous()
             await MainActor.run {
-                LCControlAgent.shared.startIfNeeded()
-                Self.consumePendingManagedLaunchIfNeeded()
+                if DataManager.shared.model.multiLCStatus != 2 {
+                    LCControlAgent.shared.startIfNeeded()
+                    LCWorkerRuntime.shared.reconcileOnHostStartup()
+                    Self.consumePendingManagedLaunchIfNeeded()
+                }
             }
         }
     }

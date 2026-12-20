@@ -318,12 +318,18 @@ class LCAppModel: ObservableObject, Hashable {
                 shouldClearRunningState = false
                 return
             }
+            if LCWorkerRuntime.shared.isUsing(container: currentDataFolder) {
+                try await LCWorkerRuntime.shared.launch(appModel: self, containerFolderName: currentDataFolder, urlStr: urlStr)
+                await MainActor.run { self.isAppRunning = false }
+                shouldClearRunningState = false
+                return
+            }
         }
 
         // Fail-Closed Control Center mutual-exclusion lease gate for managed containers
         var acquiredControlLeaseId: String? = nil
         if isManagedByControl, let currentDataFolder {
-            if LCUtils.liveProcessBundleIdentifier() == nil {
+            if LCUtils.liveProcessBundleIdentifier() == nil && !LCWorkerRuntime.shared.hasAvailableWorker {
                 if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty {
                     await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: preAcquiredLeaseId)
                 }
@@ -434,7 +440,21 @@ class LCAppModel: ObservableObject, Hashable {
 #if targetEnvironment(simulator)
             jitNeeded = false
 #endif
-            if jitNeeded {
+            let hasNativeLiveProcess: Bool = {
+                if #available(iOS 16.0, *) {
+                    return LCUtils.liveProcessBundleIdentifier() != nil
+                }
+                return false
+            }()
+            if multitask && !hasNativeLiveProcess && LCWorkerRuntime.shared.hasAvailableWorker {
+                UserDefaults.standard.removeObject(forKey: "selected")
+                UserDefaults.standard.removeObject(forKey: "selectedContainer")
+                try await LCWorkerRuntime.shared.launch(
+                    appModel: self,
+                    containerFolderName: currentDataFolder ?? "",
+                    urlStr: urlStr
+                )
+            } else if jitNeeded {
                 if multitask, #available(iOS 17.4, *) {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                         LCUtils.launchMultitaskGuestApp(appInfo.displayName()) { pidNumber, error in

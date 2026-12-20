@@ -783,6 +783,8 @@ int LiveContainerMain(int argc, char *argv[]) {
     lcAppUrlScheme = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"][0][@"CFBundleURLSchemes"][0];
     lcAppGroupPath = [[NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:[NSClassFromString(@"LCSharedUtils") appGroupID]] path];
     isLiveProcess = [lcAppUrlScheme isEqualToString:@"liveprocess"];
+    BOOL isWorkerLC = [LCSharedUtils isWorkerProcess];
+    BOOL hasValidControlTicket = NO;
     setenv("LC_HOME_PATH", getenv("HOME"), 0);
 
     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
@@ -800,15 +802,25 @@ int LiveContainerMain(int argc, char *argv[]) {
         if(!selectedAppFromLaunchExtension) break;
         NSDate* launchDate = [lcSharedDefaults objectForKey:@"LCLaunchExtensionLaunchDate"];
         NSTimeInterval secondsSinceDate = [launchDate timeIntervalSinceNow];
-        if (secondsSinceDate >= 0 || secondsSinceDate < -3.0) break;
+        NSTimeInterval maxAge = isWorkerLC ? -25.0 : -3.0;
+        if (!launchDate || secondsSinceDate >= 0 || secondsSinceDate < maxAge) break;
+        
+        NSString *controlTicket = [lcSharedDefaults stringForKey:@"LCLaunchControlTicket"];
+        if ([controlTicket isKindOfClass:NSString.class] && controlTicket.length > 0) {
+            hasValidControlTicket = YES;
+        }
         
         selectedApp = selectedAppFromLaunchExtension;
         selectedContainer = [lcSharedDefaults stringForKey:@"LCLaunchExtensionContainerName"];
         launchUrl = [lcSharedDefaults stringForKey:@"LCLaunchExtensionLaunchURL"];
         
+        [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionScheme"];
         [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionBundleID"];
+        [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionLaunchDate"];
+        [lcSharedDefaults removeObjectForKey:@"LCLaunchControlTicket"];
         if (selectedContainer) [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionContainerName"];
         if (launchUrl) [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionLaunchURL"];
+        [lcSharedDefaults synchronize];
     } while (0);
     
     NSString* lastLaunchDataUUID;
@@ -864,8 +876,9 @@ int LiveContainerMain(int argc, char *argv[]) {
     if(selectedApp && !isSideStore && !selectedContainer) {
         selectedContainer = [LCSharedUtils findDefaultContainerWithBundleId:selectedApp];
     }
-    // Fail-Closed Guard: prevent single-process launch of Control Center managed containers from killing host WS or bypassing lease verification
-    if (!isLiveProcess && selectedApp && selectedContainer && [LCSharedUtils isManagedControlContainer:selectedContainer]) {
+    // Fail-Closed Guard: prevent single-process launch of Control Center managed containers from killing host WS or bypassing lease verification.
+    // A dedicated Worker LC carrying a fresh one-time LCLaunchControlTicket issued by the host is allowed to execute the guest app.
+    if (!isLiveProcess && !(isWorkerLC && hasValidControlTicket) && selectedApp && selectedContainer && [LCSharedUtils isManagedControlContainer:selectedContainer]) {
         [lcUserDefaults setObject:selectedApp forKey:@"LCPendingManagedLaunchBundle"];
         [lcUserDefaults setObject:selectedContainer forKey:@"LCPendingManagedLaunchContainer"];
         [lcUserDefaults removeObjectForKey:@"selected"];

@@ -273,9 +273,104 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     return errno==ESRCH ? nil : appUsageInfo[@"runningLC"];
 }
 
++ (BOOL)isTrollStoreInstalled {
+    NSString *tsPath = [NSString stringWithFormat:@"%@/../_TrollStore", NSBundle.mainBundle.bundlePath];
+    return access(tsPath.UTF8String, F_OK) == 0;
+}
+
++ (BOOL)isWorkerProcess {
+    id explicitRole = NSBundle.mainBundle.infoDictionary[@"LCWorkerRole"];
+    if ([explicitRole isKindOfClass:NSNumber.class] && [explicitRole boolValue]) {
+        return YES;
+    }
+    NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
+    if ([urlTypes isKindOfClass:NSArray.class] && urlTypes.count > 0) {
+        NSDictionary *firstType = urlTypes[0];
+        if ([firstType isKindOfClass:NSDictionary.class]) {
+            NSArray *schemes = firstType[@"CFBundleURLSchemes"];
+            if ([schemes isKindOfClass:NSArray.class] && schemes.count > 0) {
+                NSString *scheme = [schemes[0] isKindOfClass:NSString.class] ? [schemes[0] lowercaseString] : @"";
+                if (scheme.length > 0 && ![scheme isEqualToString:@"livecontainer"] && ![scheme isEqualToString:@"liveprocess"]) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
++ (int32_t)runningPIDForContainerFolderName:(NSString*)folderName {
+    if (!folderName || folderName.length == 0) {
+        return 0;
+    }
+    NSURL* infoPath = [self containerLockPath];
+    if (!infoPath) {
+        return 0;
+    }
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath.path];
+    if (!info) {
+        return 0;
+    }
+    NSDictionary* appUsageInfo = info[folderName];
+    if (![appUsageInfo isKindOfClass:NSDictionary.class]) {
+        return 0;
+    }
+    NSNumber *num57 = appUsageInfo[@"auditToken57"];
+    if (![num57 isKindOfClass:NSNumber.class]) {
+        return 0;
+    }
+    uint64_t val57 = [num57 longLongValue];
+    audit_token_t token;
+    token.val[5] = (unsigned int)(val57 >> 32);
+    token.val[7] = (unsigned int)(val57 & 0xffffffff);
+    if (token.val[5] == 0) {
+        return 0;
+    }
+    errno = 0;
+    csops_audittoken(token.val[5], 0, NULL, 0, &token);
+    if (errno == ESRCH) {
+        return 0;
+    }
+    return (int32_t)token.val[5];
+}
+
++ (void)clearContainerLockForFolderName:(NSString*)folderName {
+    if (!folderName || folderName.length == 0) {
+        return;
+    }
+    NSURL* infoPath = [self containerLockPath];
+    if (!infoPath) {
+        return;
+    }
+    NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath.path];
+    if (!info) {
+        return;
+    }
+    NSDictionary *appUsageInfo = info[folderName];
+    if ([appUsageInfo isKindOfClass:NSDictionary.class]) {
+        NSString *runningLC = appUsageInfo[@"runningLC"];
+        NSNumber *val57 = appUsageInfo[@"auditToken57"];
+        if ([runningLC isKindOfClass:NSString.class] && [val57 isKindOfClass:NSNumber.class]) {
+            NSNumber *lcVal = info[runningLC];
+            if ([lcVal isKindOfClass:NSNumber.class] && [lcVal longLongValue] == [val57 longLongValue]) {
+                [info removeObjectForKey:runningLC];
+            }
+        }
+        [info removeObjectForKey:folderName];
+        [info writeBinToFile:infoPath.path atomically:YES];
+    }
+}
+
 // lc can be something like livecontainer or livecontainer2.liveprocess, such that one LC can jump to another LC hosting the multitask app when user presses run while it's running
 + (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57 {
     NSURL* infoPath = [self containerLockPath];
+    if (!infoPath) {
+        return;
+    }
+    NSString *parentDir = infoPath.URLByDeletingLastPathComponent.path;
+    if (parentDir.length > 0) {
+        [NSFileManager.defaultManager createDirectoryAtPath:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
     
     NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath.path];
     if (!info) {
