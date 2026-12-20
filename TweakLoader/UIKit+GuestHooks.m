@@ -40,6 +40,12 @@ static void UIKitGuestHooksInit() {
         }
 
     }
+
+    NSString *scheme = [NSUserDefaults.lcAppUrlScheme lowercaseString];
+    if (!NSUserDefaults.isLiveProcess && ([scheme isEqualToString:@"livecontainer2"] || [scheme isEqualToString:@"livecontainer3"])) {
+        extern void LCInstallWorkerOverlayIfNeeded(void);
+        LCInstallWorkerOverlayIfNeeded();
+    }
 }
 
 NSString* findDefaultContainerWithBundleId(NSString* bundleId) {
@@ -777,3 +783,195 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 @end
+
+#pragma mark - Worker LC Floating Control Pill (iOS 15 TrollStore Multi-LC)
+
+@interface LCWorkerOverlayWindow : UIWindow
+@property (nonatomic, weak) UIButton *pillButton;
+@end
+
+@implementation LCWorkerOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.rootViewController.presentedViewController != nil) {
+        return [super hitTest:point withEvent:event];
+    }
+    UIButton *btn = self.pillButton;
+    if (!btn || btn.hidden || btn.alpha <= 0.01) {
+        return nil;
+    }
+    CGPoint ptInBtn = [self convertPoint:point toView:btn];
+    CGRect expanded = CGRectInset(btn.bounds, -6.0, -6.0);
+    if (CGRectContainsPoint(expanded, ptInBtn)) {
+        return btn;
+    }
+    return nil;
+}
+@end
+
+@interface LCWorkerOverlayViewController : UIViewController
+@property (nonatomic, strong) UIButton *pillButton;
+@end
+
+@implementation LCWorkerOverlayViewController
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskAll;
+}
+
+- (BOOL)shouldAutorotate {
+    return YES;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = CGRectMake(0, 0, 48.0, 28.0);
+    btn.layer.cornerRadius = 14.0;
+    btn.layer.borderWidth = 0.75;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    btn.clipsToBounds = YES;
+    btn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.68];
+    [btn setTitle:@"WOS" forState:UIControlStateNormal];
+    [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    [btn addTarget:self action:@selector(handlePillTap) forControlEvents:UIControlEventTouchUpInside];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+    [btn addGestureRecognizer:pan];
+
+    [self.view addSubview:btn];
+    self.pillButton = btn;
+    if ([self.view.window isKindOfClass:LCWorkerOverlayWindow.class]) {
+        ((LCWorkerOverlayWindow *)self.view.window).pillButton = btn;
+    }
+    [self positionDefaultPillIfNeeded];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.pillButton && CGPointEqualToPoint(self.pillButton.center, CGPointMake(24.0, 14.0))) {
+        [self positionDefaultPillIfNeeded];
+    } else if (self.pillButton) {
+        [self snapButtonToEdge:self.pillButton animated:NO];
+    }
+}
+
+- (void)positionDefaultPillIfNeeded {
+    if (!self.pillButton) return;
+    UIEdgeInsets insets = self.view.safeAreaInsets;
+    CGFloat minY = MAX(insets.top + 52.0, 80.0);
+    self.pillButton.center = CGPointMake(self.view.bounds.size.width - insets.right - 32.0, minY);
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    UIView *btn = pan.view;
+    if (!btn) return;
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGPoint delta = [pan translationInView:self.view];
+        btn.center = CGPointMake(btn.center.x + delta.x, btn.center.y + delta.y);
+        [pan setTranslation:CGPointZero inView:self.view];
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        [self snapButtonToEdge:btn animated:YES];
+    }
+}
+
+- (void)snapButtonToEdge:(UIView *)btn animated:(BOOL)animated {
+    UIEdgeInsets insets = self.view.safeAreaInsets;
+    CGFloat halfW = btn.bounds.size.width * 0.5;
+    CGFloat halfH = btn.bounds.size.height * 0.5;
+    CGFloat width = self.view.bounds.size.width;
+    CGFloat height = self.view.bounds.size.height;
+    CGFloat targetX = (btn.center.x < width * 0.5)
+        ? (insets.left + halfW + 6.0)
+        : (width - insets.right - halfW - 6.0);
+    CGFloat minY = insets.top + halfH + 6.0;
+    CGFloat maxY = MAX(minY, height - insets.bottom - halfH - 6.0);
+    CGFloat targetY = MIN(MAX(btn.center.y, minY), maxY);
+    void (^apply)(void) = ^{
+        btn.center = CGPointMake(targetX, targetY);
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState animations:apply completion:nil];
+    } else {
+        apply();
+    }
+}
+
+- (void)handlePillTap {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"WOS LC"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"结束游戏并回收存档"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults synchronize];
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+        NSURL *hostURL = [NSURL URLWithString:@"livecontainer://"];
+        if (hostURL) {
+            [UIApplication.sharedApplication hook_openURL:hostURL options:@{} completionHandler:nil];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            exit(0);
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"返回 WOS LC（保持游戏后台）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        NSURL *hostURL = [NSURL URLWithString:@"livecontainer://"];
+        if (hostURL) {
+            [UIApplication.sharedApplication hook_openURL:hostURL options:@{} completionHandler:nil];
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController && self.pillButton) {
+        sheet.popoverPresentationController.sourceView = self.pillButton;
+        sheet.popoverPresentationController.sourceRect = self.pillButton.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+@end
+
+static LCWorkerOverlayWindow *sWorkerOverlayWindow = nil;
+
+static void LCAttachWorkerOverlayNow(void) {
+    UIWindowScene *activeScene = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (ws.activationState == UISceneActivationStateForegroundActive || !activeScene) {
+                activeScene = ws;
+            }
+        }
+    }
+    if (!activeScene) return;
+    if (!sWorkerOverlayWindow) {
+        LCWorkerOverlayWindow *win = [[LCWorkerOverlayWindow alloc] initWithWindowScene:activeScene];
+        win.windowLevel = UIWindowLevelStatusBar + 120.0;
+        win.backgroundColor = UIColor.clearColor;
+        LCWorkerOverlayViewController *vc = [[LCWorkerOverlayViewController alloc] init];
+        win.rootViewController = vc;
+        win.pillButton = vc.pillButton;
+        win.hidden = NO;
+        sWorkerOverlayWindow = win;
+    } else {
+        if (sWorkerOverlayWindow.windowScene != activeScene) {
+            sWorkerOverlayWindow.windowScene = activeScene;
+        }
+        sWorkerOverlayWindow.hidden = NO;
+    }
+}
+
+void LCInstallWorkerOverlayIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCAttachWorkerOverlayNow();
+            });
+        }];
+    });
+}

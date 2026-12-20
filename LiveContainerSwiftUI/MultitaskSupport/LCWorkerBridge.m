@@ -7,6 +7,7 @@
 
 #import "LCWorkerBridge.h"
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <signal.h>
@@ -20,6 +21,42 @@ typedef id (*BKSAssertionInitFn)(id, SEL, int, unsigned int, unsigned int, NSStr
 static id sKeepAliveAssertion = nil;
 static BOOL sHasKeepAliveBgTask = NO;
 static UIBackgroundTaskIdentifier sKeepAliveBgTask = 0;
+static AVAudioPlayer *sSilentAudioPlayer = nil;
+
+static NSData *LCCreateSilentWAVData(void) {
+    const uint32_t sampleRate = 8000;
+    const uint16_t numChannels = 1;
+    const uint16_t bitsPerSample = 8;
+    const uint32_t dataSize = sampleRate; // 1 second
+    const uint32_t byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+    const uint32_t riffChunkSize = 36 + dataSize;
+    const uint32_t fmtChunkSize = 16;
+    const uint16_t audioFormat = 1; // PCM
+
+    NSMutableData *wav = [NSMutableData dataWithCapacity:44 + dataSize];
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&riffChunkSize length:4];
+    [wav appendBytes:"WAVE" length:4];
+    [wav appendBytes:"fmt " length:4];
+    [wav appendBytes:&fmtChunkSize length:4];
+    [wav appendBytes:&audioFormat length:2];
+    [wav appendBytes:&numChannels length:2];
+    [wav appendBytes:&sampleRate length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&blockAlign length:2];
+    [wav appendBytes:&bitsPerSample length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataSize length:4];
+
+    uint8_t *samples = malloc(dataSize);
+    if (samples) {
+        memset(samples, 0x80, dataSize); // unsigned 8-bit PCM silence midpoint
+        [wav appendBytes:samples length:dataSize];
+        free(samples);
+    }
+    return wav;
+}
 
 static id LCGetLSApplicationWorkspace(void) {
     Class cls = NSClassFromString(@"LSApplicationWorkspace");
@@ -160,6 +197,37 @@ static void *LCBackBoardServicesHandle(void) {
 
 + (void)beginBackgroundKeepAlive {
     void (^work)(void) = ^{
+        // 1. Mix-with-others silent playback keeps host WS alive under iOS 15 runningboardd without muting game audio.
+        if (!sSilentAudioPlayer) {
+            NSError *sessionErr = nil;
+            AVAudioSession *session = [AVAudioSession sharedInstance];
+            [session setCategory:AVAudioSessionCategoryPlayback
+                     withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                           error:&sessionErr];
+            if (!sessionErr) {
+                [session setActive:YES error:&sessionErr];
+            }
+            if (sessionErr) {
+                NSLog(@"[LCWorker] AVAudioSession keep-alive setup error: %@", sessionErr.localizedDescription);
+            }
+            NSError *playerErr = nil;
+            AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:LCCreateSilentWAVData() error:&playerErr];
+            if (player && !playerErr) {
+                player.numberOfLoops = -1;
+                player.volume = 0.0f;
+                [player prepareToPlay];
+                BOOL started = [player play];
+                sSilentAudioPlayer = player;
+                NSLog(@"[LCWorker] silent audio keep-alive started=%d", started ? 1 : 0);
+            } else {
+                NSLog(@"[LCWorker] AVAudioPlayer init error: %@", playerErr.localizedDescription);
+            }
+        } else if (!sSilentAudioPlayer.isPlaying) {
+            [[AVAudioSession sharedInstance] setActive:YES error:nil];
+            [sSilentAudioPlayer play];
+        }
+
+        // 2. BackBoard assertion + UIKit background task as secondary safeguard.
         if (!sKeepAliveAssertion) {
             LCBackBoardServicesHandle();
             Class assertionCls = NSClassFromString(@"BKSProcessAssertion");
@@ -197,6 +265,14 @@ static void *LCBackBoardServicesHandle(void) {
 
 + (void)endBackgroundKeepAlive {
     void (^work)(void) = ^{
+        if (sSilentAudioPlayer) {
+            [sSilentAudioPlayer stop];
+            sSilentAudioPlayer = nil;
+            [[AVAudioSession sharedInstance] setActive:NO
+                                           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                                 error:nil];
+            NSLog(@"[LCWorker] silent audio keep-alive stopped");
+        }
         if (sKeepAliveAssertion) {
             SEL invSel = NSSelectorFromString(@"invalidate");
             if ([sKeepAliveAssertion respondsToSelector:invSel]) {

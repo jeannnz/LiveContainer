@@ -162,6 +162,7 @@ host_priv_keys = {
     "com.apple.frontboard.launchapplications": True,
     "com.apple.springboard.opensensitiveurl": True,
     "com.apple.private.assertions.unlimitedassertion": True,
+    "com.apple.multitasking.unlimitedassertions": True,
     "com.apple.multitasking.systemappassertions": True,
 }
 
@@ -266,6 +267,7 @@ for key in (
     "com.apple.frontboard.launchapplications",
     "com.apple.springboard.opensensitiveurl",
     "com.apple.private.assertions.unlimitedassertion",
+    "com.apple.multitasking.unlimitedassertions",
     "com.apple.multitasking.systemappassertions",
 ):
     assert ent.get(key) is True, f"Missing host entitlement: {key}"

@@ -132,6 +132,14 @@ final class LCWorkerRuntime {
         !discoverInstalledWorkers().isEmpty
     }
 
+    var hasFreeWorkerSlot: Bool {
+        let installed = discoverInstalledWorkers()
+        guard !installed.isEmpty else { return false }
+        return installed.contains(where: { candidate in
+            !LCSharedUtils.isLCScheme(inUse: candidate.scheme) && !isSchemeTracked(candidate.scheme)
+        })
+    }
+
     var activeContainerUUIDs: [String] {
         lock.lock()
         defer { lock.unlock() }

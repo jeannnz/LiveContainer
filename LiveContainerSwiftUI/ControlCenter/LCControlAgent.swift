@@ -1414,6 +1414,26 @@ final class LCControlAgent: ObservableObject {
 
     func switchAndLaunchAccount(item: LCControlAccountCatalogItem) async throws {
         var containerUUID = item.thisDeviceContainerUuid ?? ""
+        let hasNativeLiveProcess: Bool = {
+            if #available(iOS 16.0, *) {
+                return LCUtils.liveProcessBundleIdentifier() != nil
+            }
+            return false
+        }()
+        // In single-slot Worker mode (iOS 15 TrollStore), auto-stop & reclaim the active account before switching.
+        if !hasNativeLiveProcess && LCWorkerRuntime.shared.hasAvailableWorker && !LCWorkerRuntime.shared.hasFreeWorkerSlot {
+            let activeOthers = LCWorkerRuntime.shared.activeContainerUUIDs.filter { $0 != containerUUID }
+            for otherUUID in activeOthers {
+                let otherAccountId = accountCatalog.first(where: { $0.thisDeviceContainerUuid == otherUUID })?.accountId
+                    ?? store.binding(for: otherUUID)?.accountId
+                    ?? ""
+                guard !otherAccountId.isEmpty else {
+                    throw "Another game container is running in Worker LC without a bound Control Center account. Stop it first before switching."
+                }
+                logEvent("Auto-stopping running worker account \(otherAccountId) (\(otherUUID)) before switching to \(item.accountId)")
+                try await stopLocalContainer(containerUUID: otherUUID, accountId: otherAccountId)
+            }
+        }
         if !item.hasLocalContainer || item.needsSyncOnThisDevice || containerUUID.isEmpty {
             let outcome = try await syncAccountToThisDevice(accountId: item.accountId)
             containerUUID = outcome.containerUUID
@@ -1436,7 +1456,10 @@ final class LCControlAgent: ObservableObject {
         guard !containerUUID.isEmpty else {
             throw "Cannot locate local running container for \(item.accountId)"
         }
+        try await stopLocalContainer(containerUUID: containerUUID, accountId: item.accountId)
+    }
 
+    private func stopLocalContainer(containerUUID: String, accountId: String) async throws {
         remoteStoppingContainers.insert(containerUUID)
         defer { remoteStoppingContainers.remove(containerUUID) }
 
@@ -1453,7 +1476,7 @@ final class LCControlAgent: ObservableObject {
         let relOutcome = await postReleaseLeaseHTTP(
             requestId: reqId,
             containerUUID: containerUUID,
-            accountId: item.accountId,
+            accountId: accountId,
             leaseId: heldLease,
             leaseEpoch: heldEpoch,
             abortedLaunch: false,
@@ -1467,7 +1490,7 @@ final class LCControlAgent: ObservableObject {
                 requestId: reqId,
                 serverEndpointKey: store.currentServerEndpointKey,
                 containerUuid: containerUUID,
-                accountId: item.accountId,
+                accountId: accountId,
                 appIdentifier: snap.bundleIdentifier,
                 leaseId: heldLease,
                 leaseEpoch: heldEpoch > 0 ? heldEpoch : nil,
@@ -1481,7 +1504,7 @@ final class LCControlAgent: ObservableObject {
         case .rejectedPermanently(let code, let msg):
             await sendDeviceHelloNow()
             try? await refreshAccountCatalog()
-            logEvent("Stop release rejected permanently (\(code)) for \(item.accountId): \(msg)")
+            logEvent("Stop release rejected permanently (\(code)) for \(accountId): \(msg)")
             throw msg
         case .released(let backupSaved, let backupId):
             await sendDeviceHelloNow()
@@ -1489,11 +1512,11 @@ final class LCControlAgent: ObservableObject {
             if !backupSaved {
                 let warn = "lc.control.error.backupNotSaved".loc
                 lastSyncWarning = warn
-                logEvent("Lease released for \(item.accountId), but server skipped saving backup")
+                logEvent("Lease released for \(accountId), but server skipped saving backup")
                 throw warn
             }
             lastSyncWarning = nil
-            logEvent("Stopped \(item.accountId) & archived backup #\(backupId)")
+            logEvent("Stopped \(accountId) & archived backup #\(backupId)")
         }
     }
 
