@@ -10,9 +10,12 @@
 #include <objc/runtime.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks/Tweaks.h"
@@ -98,6 +101,38 @@ static BOOL checkJITEnabled() {
     int flags;
     csops(getpid(), 0, &flags, sizeof(flags));
     return (flags & CS_DEBUGGED) != 0;
+#endif
+}
+
+static BOOL LCTryEnableSelfJITForWorker(int *outExitCode) {
+#if TARGET_OS_MACCATALYST || TARGET_OS_SIMULATOR
+    if (outExitCode) *outExitCode = 0;
+    return YES;
+#else
+    const char *execPath = NSBundle.mainBundle.executablePath.fileSystemRepresentation;
+    if (!execPath) {
+        if (outExitCode) *outExitCode = -ENOENT;
+        return NO;
+    }
+    char *childArgv[] = { (char *)execPath, (char *)"--lc-enable-jit", NULL };
+    pid_t childPid = 0;
+    int spawnErr = posix_spawn(&childPid, execPath, NULL, NULL, childArgv, environ);
+    if (spawnErr != 0) {
+        if (outExitCode) *outExitCode = -spawnErr;
+        return NO;
+    }
+    int status = 0;
+    while (waitpid(childPid, &status, 0) < 0 && errno == EINTR) {}
+    if (outExitCode) {
+        if (WIFEXITED(status)) {
+            *outExitCode = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            *outExitCode = 128 + WTERMSIG(status);
+        } else {
+            *outExitCode = -1;
+        }
+    }
+    return checkJITEnabled();
 #endif
 }
 
@@ -785,6 +820,7 @@ int LiveContainerMain(int argc, char *argv[]) {
     isLiveProcess = [lcAppUrlScheme isEqualToString:@"liveprocess"];
     BOOL isWorkerLC = [LCSharedUtils isWorkerProcess];
     BOOL hasValidControlTicket = NO;
+    NSString *consumedControlTicket = nil;
     setenv("LC_HOME_PATH", getenv("HOME"), 0);
 
     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
@@ -808,6 +844,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         NSString *controlTicket = [lcSharedDefaults stringForKey:@"LCLaunchControlTicket"];
         if ([controlTicket isKindOfClass:NSString.class] && controlTicket.length > 0) {
             hasValidControlTicket = YES;
+            consumedControlTicket = controlTicket;
         }
         
         selectedApp = selectedAppFromLaunchExtension;
@@ -942,6 +979,18 @@ int LiveContainerMain(int argc, char *argv[]) {
         if(launchUrl) {
             lcLaunchURL = launchUrl;
             [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
+        }
+        if (isWorkerLC && [LCSharedUtils isTrollStoreInstalled] && ![LCSharedUtils certificatePassword].length && !checkJITEnabled()) {
+            int selfJITExit = -1;
+            BOOL selfJITOK = LCTryEnableSelfJITForWorker(&selfJITExit);
+            NSLog(@"[LCBootstrap] Worker self-JIT result=%d exit=%d jitNow=%d ticket=%@", selfJITOK ? 1 : 0, selfJITExit, checkJITEnabled() ? 1 : 0, consumedControlTicket ?: @"");
+            if (!checkJITEnabled()) {
+                if (consumedControlTicket.length > 0) {
+                    [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCLaunchWorkerSelfJITFailed"];
+                    [lcSharedDefaults synchronize];
+                }
+                return 0;
+            }
         }
         NSString *appError = invokeAppMain(selectedApp, selectedContainer, argc, argv);
         if (appError) {

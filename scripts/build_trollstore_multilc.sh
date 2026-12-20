@@ -199,6 +199,7 @@ for idx in (2, 3):
         "application-identifier": f"{team_id}.{w_bundle}",
         "com.apple.developer.team-identifier": team_id,
         "com.apple.developer.kernel.increased-memory-limit": True,
+        "com.apple.private.security.no-sandbox": True,
         "com.apple.security.application-groups": [grp_alt, grp_side],
         "get-task-allow": True,
         "keychain-access-groups": host_data["keychain-access-groups"],
@@ -388,6 +389,8 @@ with open(ent_path, "rb") as f:
     ent = plistlib.load(f)
 assert ent["application-identifier"] == f"{team_id}.{w_bundle}"
 assert ent["com.apple.developer.team-identifier"] == team_id
+assert ent.get("com.apple.private.security.no-sandbox") is True
+assert "com.apple.private.security.no-container" not in ent
 assert set(ent["com.apple.security.application-groups"]) == {grp_alt, grp_side}
 expected_kag = [f"{team_id}.com.kdt.livecontainer.shared"] + [f"{team_id}.com.kdt.livecontainer.shared.{i}" for i in range(1, 128)]
 assert ent["keychain-access-groups"] == expected_kag, f"Worker keychain count={len(ent['keychain-access-groups'])}"

@@ -787,29 +787,35 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 #pragma mark - Worker LC Floating Control Pill (iOS 15 TrollStore Multi-LC)
 
 @interface LCWorkerOverlayWindow : UIWindow
-@property (nonatomic, weak) UIButton *pillButton;
+@end
+
+@interface LCWorkerOverlayViewController : UIViewController
+@property (nonatomic, strong) UIButton *pillButton;
+@property (nonatomic, weak) UIWindow *previousKeyWindow;
 @end
 
 @implementation LCWorkerOverlayWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.rootViewController.presentedViewController != nil) {
+    LCWorkerOverlayViewController *vc = [self.rootViewController isKindOfClass:LCWorkerOverlayViewController.class]
+        ? (LCWorkerOverlayViewController *)self.rootViewController
+        : nil;
+    if (!vc || !vc.isViewLoaded) {
+        return nil;
+    }
+    if (vc.presentedViewController != nil) {
         return [super hitTest:point withEvent:event];
     }
-    UIButton *btn = self.pillButton;
+    UIButton *btn = vc.pillButton;
     if (!btn || btn.hidden || btn.alpha <= 0.01) {
         return nil;
     }
     CGPoint ptInBtn = [self convertPoint:point toView:btn];
-    CGRect expanded = CGRectInset(btn.bounds, -6.0, -6.0);
+    CGRect expanded = CGRectInset(btn.bounds, -10.0, -10.0);
     if (CGRectContainsPoint(expanded, ptInBtn)) {
         return btn;
     }
     return nil;
 }
-@end
-
-@interface LCWorkerOverlayViewController : UIViewController
-@property (nonatomic, strong) UIButton *pillButton;
 @end
 
 @implementation LCWorkerOverlayViewController
@@ -824,9 +830,11 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
+    self.view.userInteractionEnabled = YES;
 
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.frame = CGRectMake(0, 0, 48.0, 28.0);
+    btn.userInteractionEnabled = YES;
     btn.layer.cornerRadius = 14.0;
     btn.layer.borderWidth = 0.75;
     btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
@@ -842,9 +850,6 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
     [self.view addSubview:btn];
     self.pillButton = btn;
-    if ([self.view.window isKindOfClass:LCWorkerOverlayWindow.class]) {
-        ((LCWorkerOverlayWindow *)self.view.window).pillButton = btn;
-    }
     [self positionDefaultPillIfNeeded];
 }
 
@@ -898,7 +903,16 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 
+- (void)restorePreviousKeyWindow {
+    if (self.previousKeyWindow && self.previousKeyWindow != self.view.window) {
+        [self.previousKeyWindow makeKeyWindow];
+    }
+    self.previousKeyWindow = nil;
+}
+
 - (void)handlePillTap {
+    if (self.presentedViewController != nil) return;
+    NSLog(@"[LCWorkerOverlay] pill tapped, presenting menu");
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"WOS LC"
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
@@ -918,16 +932,31 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     [sheet addAction:[UIAlertAction actionWithTitle:@"返回 WOS LC（保持游戏后台）"
                                               style:UIAlertActionStyleDefault
                                             handler:^(__unused UIAlertAction *action) {
+        [self restorePreviousKeyWindow];
         NSURL *hostURL = [NSURL URLWithString:@"livecontainer://"];
         if (hostURL) {
             [UIApplication.sharedApplication hook_openURL:hostURL options:@{} completionHandler:nil];
         }
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(__unused UIAlertAction *action) {
+        [self restorePreviousKeyWindow];
+    }]];
     if (sheet.popoverPresentationController && self.pillButton) {
         sheet.popoverPresentationController.sourceView = self.pillButton;
         sheet.popoverPresentationController.sourceRect = self.pillButton.bounds;
     }
+    UIWindow *overlayWindow = self.view.window;
+    UIWindow *currentKey = nil;
+    for (UIWindow *window in overlayWindow.windowScene.windows) {
+        if (window.isKeyWindow && window != overlayWindow) {
+            currentKey = window;
+            break;
+        }
+    }
+    self.previousKeyWindow = currentKey;
+    [overlayWindow makeKeyWindow];
     [self presentViewController:sheet animated:YES completion:nil];
 }
 @end
@@ -947,13 +976,15 @@ static void LCAttachWorkerOverlayNow(void) {
     if (!activeScene) return;
     if (!sWorkerOverlayWindow) {
         LCWorkerOverlayWindow *win = [[LCWorkerOverlayWindow alloc] initWithWindowScene:activeScene];
-        win.windowLevel = UIWindowLevelStatusBar + 120.0;
+        win.windowLevel = UIWindowLevelAlert + 50.0;
         win.backgroundColor = UIColor.clearColor;
+        win.userInteractionEnabled = YES;
         LCWorkerOverlayViewController *vc = [[LCWorkerOverlayViewController alloc] init];
         win.rootViewController = vc;
-        win.pillButton = vc.pillButton;
+        [vc loadViewIfNeeded];
         win.hidden = NO;
         sWorkerOverlayWindow = win;
+        NSLog(@"[LCWorkerOverlay] attached window=%@ pill=%@", win, vc.pillButton);
     } else {
         if (sWorkerOverlayWindow.windowScene != activeScene) {
             sWorkerOverlayWindow.windowScene = activeScene;

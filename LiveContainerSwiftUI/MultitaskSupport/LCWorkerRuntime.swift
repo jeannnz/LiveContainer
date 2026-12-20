@@ -37,6 +37,19 @@ final class LCWorkerRuntime {
     private var exitSources: [String: DispatchSourceProcess] = [:]
     private var pollTimer: DispatchSourceTimer?
     private var isMonitoringForeground = false
+    private var selfJITUnavailable = false
+
+    private func isSelfJITUnavailable() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return selfJITUnavailable
+    }
+
+    private func markSelfJITUnavailable() {
+        lock.lock()
+        selfJITUnavailable = true
+        lock.unlock()
+    }
 
     private var sharedDefaults: UserDefaults {
         LCUtils.appGroupUserDefault
@@ -215,24 +228,30 @@ final class LCWorkerRuntime {
 
         let ticket = UUID().uuidString
         let defaults = sharedDefaults
-        defaults.set(slot.scheme, forKey: "LCLaunchExtensionScheme")
-        defaults.set(appModel.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
-        defaults.set(containerFolderName, forKey: "LCLaunchExtensionContainerName")
-        if let urlStr, !urlStr.isEmpty {
-            defaults.set(urlStr, forKey: "LCLaunchExtensionLaunchURL")
-        } else {
-            defaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
+        let writeTicket: (String) -> Void = { token in
+            defaults.set(slot.scheme, forKey: "LCLaunchExtensionScheme")
+            defaults.set(appModel.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
+            defaults.set(containerFolderName, forKey: "LCLaunchExtensionContainerName")
+            if let urlStr, !urlStr.isEmpty {
+                defaults.set(urlStr, forKey: "LCLaunchExtensionLaunchURL")
+            } else {
+                defaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
+            }
+            defaults.set(Date(), forKey: "LCLaunchExtensionLaunchDate")
+            defaults.set(token, forKey: "LCLaunchControlTicket")
+            defaults.removeObject(forKey: "LCLaunchWorkerSelfJITFailed")
+            defaults.synchronize()
         }
-        defaults.set(Date(), forKey: "LCLaunchExtensionLaunchDate")
-        defaults.set(ticket, forKey: "LCLaunchControlTicket")
-        defaults.synchronize()
+        writeTicket(ticket)
 
         let hasCert = !(LCSharedUtils.certificatePassword()?.isEmpty ?? true)
-        let useJIT = LCSharedUtils.isTrollStoreInstalled() && !hasCert
-        NSLog("[LCWorker] launch requested: container=%@ app=%@ slot=%@ bundle=%@ useJIT=%d", containerFolderName, appModel.bundleIdentifier, slot.scheme, slot.bundleId, useJIT ? 1 : 0)
+        let needsJIT = LCSharedUtils.isTrollStoreInstalled() && !hasCert
+        let trySelfJIT = needsJIT && !isSelfJITUnavailable()
+        let initialUseTrollStoreJIT = needsJIT && !trySelfJIT
+        NSLog("[LCWorker] launch requested: container=%@ app=%@ slot=%@ bundle=%@ useJIT=%d selfJIT=%d", containerFolderName, appModel.bundleIdentifier, slot.scheme, slot.bundleId, initialUseTrollStoreJIT ? 1 : 0, trySelfJIT ? 1 : 0)
 
         LCWorkerBridge.beginBackgroundKeepAlive()
-        let launchIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: useJIT)
+        let launchIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: initialUseTrollStoreJIT)
         if !launchIssued {
             clearPendingTicketIfMatches(ticket)
             releaseKeepAliveIfIdle()
@@ -241,12 +260,28 @@ final class LCWorkerRuntime {
         }
 
         var detectedPID: Int32 = 0
+        var didFallbackToTrollStore = false
         for _ in 0..<75 {
             try? await Task.sleep(nanoseconds: 200_000_000)
             let pid = LCSharedUtils.runningPID(forContainerFolderName: containerFolderName)
             if pid > 0 {
                 detectedPID = pid
                 break
+            }
+            if trySelfJIT && !didFallbackToTrollStore && defaults.string(forKey: "LCLaunchWorkerSelfJITFailed") == ticket {
+                markSelfJITUnavailable()
+                didFallbackToTrollStore = true
+                NSLog("[LCWorker] self-JIT failed for worker=%@, falling back to TrollStore JIT", slot.bundleId)
+                _ = LCWorkerBridge.terminateApplication(withBundleId: slot.bundleId, pid: 0)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                writeTicket(ticket)
+                let fallbackIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: true)
+                if !fallbackIssued {
+                    clearPendingTicketIfMatches(ticket)
+                    releaseKeepAliveIfIdle()
+                    NSLog("[LCWorker] TrollStore JIT fallback FAILED for worker=%@", slot.bundleId)
+                    throw "Failed to launch worker app \(slot.bundleId)."
+                }
             }
         }
 
