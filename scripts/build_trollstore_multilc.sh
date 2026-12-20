@@ -159,6 +159,7 @@ def subst(obj):
 host_priv_keys = {
     "com.apple.multitasking.termination": True,
     "com.apple.springboard.launchapplications": True,
+    "com.apple.frontboard.launchapplications": True,
     "com.apple.springboard.opensensitiveurl": True,
     "com.apple.private.assertions.unlimitedassertion": True,
     "com.apple.multitasking.systemappassertions": True,
@@ -262,6 +263,7 @@ assert ent["keychain-access-groups"] == expected_kag, f"Host keychain count={len
 for key in (
     "com.apple.multitasking.termination",
     "com.apple.springboard.launchapplications",
+    "com.apple.frontboard.launchapplications",
     "com.apple.springboard.opensensitiveurl",
     "com.apple.private.assertions.unlimitedassertion",
     "com.apple.multitasking.systemappassertions",

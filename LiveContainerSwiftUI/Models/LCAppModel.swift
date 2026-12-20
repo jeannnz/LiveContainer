@@ -326,10 +326,17 @@ class LCAppModel: ObservableObject, Hashable {
             }
         }
 
+        let hasNativeLiveProcess: Bool = {
+            if #available(iOS 16.0, *) {
+                return LCUtils.liveProcessBundleIdentifier() != nil
+            }
+            return false
+        }()
+
         // Fail-Closed Control Center mutual-exclusion lease gate for managed containers
         var acquiredControlLeaseId: String? = nil
         if isManagedByControl, let currentDataFolder {
-            if LCUtils.liveProcessBundleIdentifier() == nil && !LCWorkerRuntime.shared.hasAvailableWorker {
+            if !hasNativeLiveProcess && !LCWorkerRuntime.shared.hasAvailableWorker {
                 if let preAcquiredLeaseId, !preAcquiredLeaseId.isEmpty {
                     await LCControlAgent.shared.abortLeaseOnLaunchFailure(containerUUID: currentDataFolder, leaseId: preAcquiredLeaseId)
                 }
@@ -440,12 +447,6 @@ class LCAppModel: ObservableObject, Hashable {
 #if targetEnvironment(simulator)
             jitNeeded = false
 #endif
-            let hasNativeLiveProcess: Bool = {
-                if #available(iOS 16.0, *) {
-                    return LCUtils.liveProcessBundleIdentifier() != nil
-                }
-                return false
-            }()
             if multitask && !hasNativeLiveProcess && LCWorkerRuntime.shared.hasAvailableWorker {
                 UserDefaults.standard.removeObject(forKey: "selected")
                 UserDefaults.standard.removeObject(forKey: "selectedContainer")

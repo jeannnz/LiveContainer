@@ -56,21 +56,25 @@ static void *LCBackBoardServicesHandle(void) {
 
 + (BOOL)launchApplicationWithBundleId:(NSString *)bundleId viaTrollStoreJIT:(BOOL)useTrollStoreJIT {
     if (bundleId.length == 0) return NO;
+    NSLog(@"[LCWorker] launch bundleId=%@ useJIT=%d", bundleId, useTrollStoreJIT ? 1 : 0);
     id workspace = LCGetLSApplicationWorkspace();
 
     if (useTrollStoreJIT) {
         NSString *encoded = [bundleId stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
         NSURL *jitURL = [NSURL URLWithString:[NSString stringWithFormat:@"apple-magnifier://enable-jit?bundle-id=%@", encoded ?: bundleId]];
-        if (jitURL && workspace) {
-            SEL openSensitiveSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
-            if ([workspace respondsToSelector:openSensitiveSel]) {
-                IMP imp = [workspace methodForSelector:openSensitiveSel];
-                if (imp && ((LSOpenBoolURLFn)imp)(workspace, openSensitiveSel, jitURL, nil)) {
-                    return YES;
-                }
-            }
+        if (!jitURL) return NO;
+
+        __block BOOL isForeground = NO;
+        void (^checkState)(void) = ^{
+            isForeground = (UIApplication.sharedApplication.applicationState == UIApplicationStateActive);
+        };
+        if (NSThread.isMainThread) {
+            checkState();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), checkState);
         }
-        if (jitURL) {
+
+        if (isForeground) {
             __block BOOL opened = NO;
             void (^openBlock)(void) = ^{
                 UIApplication *app = UIApplication.sharedApplication;
@@ -84,9 +88,38 @@ static void *LCBackBoardServicesHandle(void) {
             } else {
                 dispatch_sync(dispatch_get_main_queue(), openBlock);
             }
-            return opened;
+            if (opened) {
+                NSLog(@"[LCWorker] opened TrollStore JIT URL in foreground for %@", bundleId);
+                return YES;
+            }
         }
-        return NO;
+
+        if (workspace) {
+            SEL openSensitiveSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+            if ([workspace respondsToSelector:openSensitiveSel]) {
+                IMP imp = [workspace methodForSelector:openSensitiveSel];
+                if (imp && ((LSOpenBoolURLFn)imp)(workspace, openSensitiveSel, jitURL, nil)) {
+                    NSLog(@"[LCWorker] opened TrollStore JIT URL via LSApplicationWorkspace for %@", bundleId);
+                    return YES;
+                }
+            }
+        }
+
+        __block BOOL fallbackOpened = NO;
+        void (^fallbackBlock)(void) = ^{
+            UIApplication *app = UIApplication.sharedApplication;
+            if ([app canOpenURL:jitURL]) {
+                [app openURL:jitURL options:@{} completionHandler:nil];
+                fallbackOpened = YES;
+            }
+        };
+        if (NSThread.isMainThread) {
+            fallbackBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), fallbackBlock);
+        }
+        NSLog(@"[LCWorker] TrollStore JIT URL fallback result=%d for %@", fallbackOpened ? 1 : 0, bundleId);
+        return fallbackOpened;
     }
 
     if (!workspace) return NO;
@@ -94,7 +127,9 @@ static void *LCBackBoardServicesHandle(void) {
     if (![workspace respondsToSelector:openAppSel]) return NO;
     IMP imp = [workspace methodForSelector:openAppSel];
     if (!imp) return NO;
-    return ((LSOpenAppFn)imp)(workspace, openAppSel, bundleId);
+    BOOL ok = ((LSOpenAppFn)imp)(workspace, openAppSel, bundleId);
+    NSLog(@"[LCWorker] openApplicationWithBundleID=%@ ok=%d", bundleId, ok ? 1 : 0);
+    return ok;
 }
 
 + (BOOL)terminateApplicationWithBundleId:(NSString *)bundleId pid:(int32_t)pid {

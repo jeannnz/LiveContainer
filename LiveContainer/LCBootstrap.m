@@ -803,7 +803,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         NSDate* launchDate = [lcSharedDefaults objectForKey:@"LCLaunchExtensionLaunchDate"];
         NSTimeInterval secondsSinceDate = [launchDate timeIntervalSinceNow];
         NSTimeInterval maxAge = isWorkerLC ? -25.0 : -3.0;
-        if (!launchDate || secondsSinceDate >= 0 || secondsSinceDate < maxAge) break;
+        if (!launchDate || secondsSinceDate > 1.0 || secondsSinceDate < maxAge) break;
         
         NSString *controlTicket = [lcSharedDefaults stringForKey:@"LCLaunchControlTicket"];
         if ([controlTicket isKindOfClass:NSString.class] && controlTicket.length > 0) {
@@ -813,6 +813,9 @@ int LiveContainerMain(int argc, char *argv[]) {
         selectedApp = selectedAppFromLaunchExtension;
         selectedContainer = [lcSharedDefaults stringForKey:@"LCLaunchExtensionContainerName"];
         launchUrl = [lcSharedDefaults stringForKey:@"LCLaunchExtensionLaunchURL"];
+        if (isWorkerLC) {
+            NSLog(@"[LCBootstrap] Worker launch ticket: app=%@ container=%@ validTicket=%d age=%.2f", selectedApp, selectedContainer, hasValidControlTicket ? 1 : 0, secondsSinceDate);
+        }
         
         [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionScheme"];
         [lcSharedDefaults removeObjectForKey:@"LCLaunchExtensionBundleID"];

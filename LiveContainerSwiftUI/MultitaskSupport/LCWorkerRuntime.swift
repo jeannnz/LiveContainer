@@ -76,6 +76,18 @@ final class LCWorkerRuntime {
         LCSharedUtils.isWorkerProcess()
     }
 
+    private func canOpenWorkerScheme(_ scheme: String) -> Bool {
+        guard let url = URL(string: "\(scheme)://") else { return false }
+        if Thread.isMainThread {
+            return UIApplication.shared.canOpenURL(url)
+        }
+        var allowed = false
+        DispatchQueue.main.sync {
+            allowed = UIApplication.shared.canOpenURL(url)
+        }
+        return allowed
+    }
+
     func discoverInstalledWorkers() -> [LCWorkerSlot] {
         guard !isCurrentProcessWorker else { return [] }
         let hostBundle = Bundle.main.bundleIdentifier ?? "com.godot.livecontainer"
@@ -102,8 +114,15 @@ final class LCWorkerRuntime {
 
         var slots: [LCWorkerSlot] = []
         for spec in specs {
-            if let matched = spec.candidates.first(where: { LCWorkerBridge.isApplicationInstalled(withBundleId: $0) }) {
-                slots.append(LCWorkerSlot(scheme: spec.scheme, bundleId: matched))
+            let canOpen = canOpenWorkerScheme(spec.scheme)
+            let exactMatch = spec.candidates.first(where: { LCWorkerBridge.isApplicationInstalled(withBundleId: $0) })
+            if canOpen {
+                let resolvedBundle = exactMatch ?? spec.candidates[0]
+                slots.append(LCWorkerSlot(scheme: spec.scheme, bundleId: resolvedBundle))
+                NSLog("[LCWorker] discovered scheme=%@ bundle=%@ (canOpen=1 exact=%d)", spec.scheme, resolvedBundle, exactMatch != nil ? 1 : 0)
+            } else if let exactMatch {
+                slots.append(LCWorkerSlot(scheme: spec.scheme, bundleId: exactMatch))
+                NSLog("[LCWorker] discovered scheme=%@ bundle=%@ (canOpen=0 exact=1)", spec.scheme, exactMatch)
             }
         }
         return slots
@@ -202,12 +221,14 @@ final class LCWorkerRuntime {
 
         let hasCert = !(LCSharedUtils.certificatePassword()?.isEmpty ?? true)
         let useJIT = LCSharedUtils.isTrollStoreInstalled() && !hasCert
+        NSLog("[LCWorker] launch requested: container=%@ app=%@ slot=%@ bundle=%@ useJIT=%d", containerFolderName, appModel.bundleIdentifier, slot.scheme, slot.bundleId, useJIT ? 1 : 0)
 
         LCWorkerBridge.beginBackgroundKeepAlive()
         let launchIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: useJIT)
         if !launchIssued {
             clearPendingTicketIfMatches(ticket)
             releaseKeepAliveIfIdle()
+            NSLog("[LCWorker] launch FAILED to invoke worker bundle=%@", slot.bundleId)
             throw "Failed to launch worker app \(slot.bundleId)."
         }
 
@@ -224,8 +245,10 @@ final class LCWorkerRuntime {
         guard detectedPID > 0 else {
             clearPendingTicketIfMatches(ticket)
             releaseKeepAliveIfIdle()
+            NSLog("[LCWorker] launch TIMEOUT waiting for container=%@ in worker=%@", containerFolderName, slot.bundleId)
             throw "Worker \(slot.bundleId) did not register container \(containerFolderName) in time. Please check TrollStore JIT / worker installation."
         }
+        NSLog("[LCWorker] launch OK: container=%@ worker=%@ pid=%d", containerFolderName, slot.bundleId, detectedPID)
 
         let session = LCWorkerSession(
             containerUUID: containerFolderName,
@@ -260,6 +283,7 @@ final class LCWorkerRuntime {
             return true
         }
 
+        NSLog("[LCWorker] terminate requested: container=%@ bundle=%@ pid=%d", containerUUID, targetBundleId, targetPID)
         _ = LCWorkerBridge.terminateApplication(withBundleId: targetBundleId, pid: targetPID)
 
         let deadline = Date().addingTimeInterval(max(3.5, graceSeconds + 2.0))
@@ -272,6 +296,7 @@ final class LCWorkerRuntime {
             if remainingLockPID <= 0 && !trackedStillAlive {
                 LCSharedUtils.clearContainerLock(forFolderName: containerUUID)
                 finalizeExitedSession(containerUUID: containerUUID, bundleId: tracked?.bundleIdentifier ?? "", pid: targetPID)
+                NSLog("[LCWorker] terminate OK: container=%@", containerUUID)
                 return true
             }
             if !escalated && Date() >= escalateAt {
