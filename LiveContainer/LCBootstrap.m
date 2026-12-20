@@ -10,7 +10,6 @@
 #include <objc/runtime.h>
 
 #include <dlfcn.h>
-#include <errno.h>
 #include <execinfo.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -786,7 +785,6 @@ int LiveContainerMain(int argc, char *argv[]) {
     isLiveProcess = [lcAppUrlScheme isEqualToString:@"liveprocess"];
     BOOL isWorkerLC = [LCSharedUtils isWorkerProcess];
     BOOL hasValidControlTicket = NO;
-    NSString *consumedControlTicket = nil;
     setenv("LC_HOME_PATH", getenv("HOME"), 0);
 
     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
@@ -810,7 +808,6 @@ int LiveContainerMain(int argc, char *argv[]) {
         NSString *controlTicket = [lcSharedDefaults stringForKey:@"LCLaunchControlTicket"];
         if ([controlTicket isKindOfClass:NSString.class] && controlTicket.length > 0) {
             hasValidControlTicket = YES;
-            consumedControlTicket = controlTicket;
         }
         
         selectedApp = selectedAppFromLaunchExtension;
@@ -945,33 +942,6 @@ int LiveContainerMain(int argc, char *argv[]) {
         if(launchUrl) {
             lcLaunchURL = launchUrl;
             [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
-        }
-        if (isWorkerLC && [LCSharedUtils isTrollStoreInstalled] && ![LCSharedUtils certificatePassword].length && !checkJITEnabled() && consumedControlTicket.length > 0) {
-            [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCWorkerWaitingJITTicket"];
-            [lcSharedDefaults setInteger:getpid() forKey:@"LCWorkerWaitingJITPID"];
-            [lcSharedDefaults synchronize];
-            NSLog(@"[LCBootstrap] Worker pid=%d waiting for host JIT helper ticket=%@", getpid(), consumedControlTicket);
-
-            for (int i = 0; i < 120; i++) {
-                if (checkJITEnabled()) {
-                    break;
-                }
-                if ([[lcSharedDefaults stringForKey:@"LCWorkerJITHelperAborted"] isEqualToString:consumedControlTicket]) {
-                    break;
-                }
-                usleep(25000);
-            }
-
-            [lcSharedDefaults removeObjectForKey:@"LCWorkerWaitingJITPID"];
-            [lcSharedDefaults removeObjectForKey:@"LCWorkerWaitingJITTicket"];
-            [lcSharedDefaults synchronize];
-            NSLog(@"[LCBootstrap] Worker pid=%d JIT wait finished jitNow=%d", getpid(), checkJITEnabled() ? 1 : 0);
-
-            if (!checkJITEnabled()) {
-                [lcSharedDefaults setObject:consumedControlTicket forKey:@"LCLaunchWorkerSelfJITFailed"];
-                [lcSharedDefaults synchronize];
-                return 0;
-            }
         }
         NSString *appError = invokeAppMain(selectedApp, selectedContainer, argc, argv);
         if (appError) {

@@ -157,9 +157,6 @@ def subst(obj):
     return obj
 
 host_priv_keys = {
-    "platform-application": True,
-    "com.apple.private.security.no-sandbox": True,
-    "com.apple.private.persona-mgmt": True,
     "com.apple.multitasking.termination": True,
     "com.apple.springboard.launchapplications": True,
     "com.apple.frontboard.launchapplications": True,
@@ -191,15 +188,6 @@ for rel, out_name, ext_app_id, is_host in specs:
         plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=True)
     raw = open(out_path, "r", encoding="utf-8").read()
     assert "$(" not in raw, f"Unexpanded placeholder in {out_path}"
-
-jit_helper_ent = {
-    "platform-application": True,
-    "com.apple.private.security.no-sandbox": True,
-    "com.apple.private.security.no-container": True,
-    "com.apple.private.persona-mgmt": True,
-}
-with open(os.path.join(ent_dir, "JitHelper.plist"), "wb") as f:
-    plistlib.dump(jit_helper_ent, f, fmt=plistlib.FMT_XML, sort_keys=True)
 
 # Shared Worker template (application-identifier patched per worker index below)
 with open(os.path.join(repo_root, "entitlements.xml"), "rb") as f:
@@ -235,26 +223,6 @@ HOST_APP="$HOST_STAGE/Payload/LiveContainer.app"
 rm -rf "$HOST_APP/Frameworks/SideStoreSupport.framework"
 find "$HOST_APP" -type d -name "_CodeSignature" -exec rm -rf {} +
 find "$HOST_APP" -type f -name "embedded.mobileprovision" -delete
-
-IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-xcrun --sdk iphoneos clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=15.0 -O2 -Wall -Werror -o "$HOST_APP/wos-jit-helper" "$REPO_ROOT/scripts/wos_jit_helper.c"
-chmod 0755 "$HOST_APP/wos-jit-helper"
-run_ldid -S"$WORK_DIR/entitlements/JitHelper.plist" "$HOST_APP/wos-jit-helper"
-JIT_HELPER_ENT_XML="$WORK_DIR/jit_helper_ent_verify.xml"
-run_ldid -e "$HOST_APP/wos-jit-helper" > "$JIT_HELPER_ENT_XML"
-python3 - <<'PY' "$JIT_HELPER_ENT_XML"
-import plistlib, sys
-with open(sys.argv[1], "rb") as f:
-    ent = plistlib.load(f)
-for key in (
-    "platform-application",
-    "com.apple.private.security.no-sandbox",
-    "com.apple.private.security.no-container",
-    "com.apple.private.persona-mgmt",
-):
-    assert ent.get(key) is True, f"Missing JitHelper entitlement: {key}"
-PY
-echo "JitHelper verified: wos-jit-helper"
 
 sign_embedded_frameworks "$HOST_APP"
 for appex in "$HOST_APP/PlugIns"/*.appex; do
@@ -294,9 +262,6 @@ assert set(ent["com.apple.security.application-groups"]) == {grp_alt, grp_side}
 expected_kag = [f"{team_id}.com.kdt.livecontainer.shared"] + [f"{team_id}.com.kdt.livecontainer.shared.{i}" for i in range(1, 128)]
 assert ent["keychain-access-groups"] == expected_kag, f"Host keychain count={len(ent['keychain-access-groups'])}"
 for key in (
-    "platform-application",
-    "com.apple.private.security.no-sandbox",
-    "com.apple.private.persona-mgmt",
     "com.apple.multitasking.termination",
     "com.apple.springboard.launchapplications",
     "com.apple.frontboard.launchapplications",
@@ -306,7 +271,6 @@ for key in (
     "com.apple.multitasking.systemappassertions",
 ):
     assert ent.get(key) is True, f"Missing host entitlement: {key}"
-assert "com.apple.private.security.no-container" not in ent, "Host must not have no-container"
 
 with open(bin_path, "rb") as f:
     buf = f.read()
@@ -424,8 +388,6 @@ with open(ent_path, "rb") as f:
     ent = plistlib.load(f)
 assert ent["application-identifier"] == f"{team_id}.{w_bundle}"
 assert ent["com.apple.developer.team-identifier"] == team_id
-assert "com.apple.private.security.no-sandbox" not in ent
-assert "com.apple.private.security.no-container" not in ent
 assert set(ent["com.apple.security.application-groups"]) == {grp_alt, grp_side}
 expected_kag = [f"{team_id}.com.kdt.livecontainer.shared"] + [f"{team_id}.com.kdt.livecontainer.shared.{i}" for i in range(1, 128)]
 assert ent["keychain-access-groups"] == expected_kag, f"Worker keychain count={len(ent['keychain-access-groups'])}"

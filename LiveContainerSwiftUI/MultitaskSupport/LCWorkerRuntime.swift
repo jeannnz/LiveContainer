@@ -37,19 +37,6 @@ final class LCWorkerRuntime {
     private var exitSources: [String: DispatchSourceProcess] = [:]
     private var pollTimer: DispatchSourceTimer?
     private var isMonitoringForeground = false
-    private var selfJITUnavailable = false
-
-    private func isSelfJITUnavailable() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return selfJITUnavailable
-    }
-
-    private func markSelfJITUnavailable() {
-        lock.lock()
-        selfJITUnavailable = true
-        lock.unlock()
-    }
 
     private var sharedDefaults: UserDefaults {
         LCUtils.appGroupUserDefault
@@ -228,33 +215,24 @@ final class LCWorkerRuntime {
 
         let ticket = UUID().uuidString
         let defaults = sharedDefaults
-        let writeTicket: (String) -> Void = { token in
-            defaults.set(slot.scheme, forKey: "LCLaunchExtensionScheme")
-            defaults.set(appModel.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
-            defaults.set(containerFolderName, forKey: "LCLaunchExtensionContainerName")
-            if let urlStr, !urlStr.isEmpty {
-                defaults.set(urlStr, forKey: "LCLaunchExtensionLaunchURL")
-            } else {
-                defaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
-            }
-            defaults.set(Date(), forKey: "LCLaunchExtensionLaunchDate")
-            defaults.set(token, forKey: "LCLaunchControlTicket")
-            defaults.removeObject(forKey: "LCWorkerWaitingJITPID")
-            defaults.removeObject(forKey: "LCWorkerWaitingJITTicket")
-            defaults.removeObject(forKey: "LCWorkerJITHelperAborted")
-            defaults.removeObject(forKey: "LCLaunchWorkerSelfJITFailed")
-            defaults.synchronize()
+        defaults.set(slot.scheme, forKey: "LCLaunchExtensionScheme")
+        defaults.set(appModel.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
+        defaults.set(containerFolderName, forKey: "LCLaunchExtensionContainerName")
+        if let urlStr, !urlStr.isEmpty {
+            defaults.set(urlStr, forKey: "LCLaunchExtensionLaunchURL")
+        } else {
+            defaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
         }
-        writeTicket(ticket)
+        defaults.set(Date(), forKey: "LCLaunchExtensionLaunchDate")
+        defaults.set(ticket, forKey: "LCLaunchControlTicket")
+        defaults.synchronize()
 
         let hasCert = !(LCSharedUtils.certificatePassword()?.isEmpty ?? true)
-        let needsJIT = LCSharedUtils.isTrollStoreInstalled() && !hasCert
-        let tryRootJIT = needsJIT && LCWorkerBridge.hasRootJITHelper() && !isSelfJITUnavailable()
-        let initialUseTrollStoreJIT = needsJIT && !tryRootJIT
-        NSLog("[LCWorker] launch requested: container=%@ app=%@ slot=%@ bundle=%@ useJIT=%d rootJIT=%d", containerFolderName, appModel.bundleIdentifier, slot.scheme, slot.bundleId, initialUseTrollStoreJIT ? 1 : 0, tryRootJIT ? 1 : 0)
+        let useJIT = LCSharedUtils.isTrollStoreInstalled() && !hasCert
+        NSLog("[LCWorker] launch requested: container=%@ app=%@ slot=%@ bundle=%@ useJIT=%d", containerFolderName, appModel.bundleIdentifier, slot.scheme, slot.bundleId, useJIT ? 1 : 0)
 
         LCWorkerBridge.beginBackgroundKeepAlive()
-        let launchIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: initialUseTrollStoreJIT)
+        let launchIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: useJIT)
         if !launchIssued {
             clearPendingTicketIfMatches(ticket)
             releaseKeepAliveIfIdle()
@@ -263,48 +241,12 @@ final class LCWorkerRuntime {
         }
 
         var detectedPID: Int32 = 0
-        var didInvokeRootHelper = false
-        var didFallbackToTrollStore = false
-        for _ in 0..<150 {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        for _ in 0..<75 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
             let pid = LCSharedUtils.runningPID(forContainerFolderName: containerFolderName)
             if pid > 0 {
                 detectedPID = pid
                 break
-            }
-
-            var shouldFallback = false
-            if tryRootJIT && !didInvokeRootHelper && !didFallbackToTrollStore,
-               defaults.string(forKey: "LCWorkerWaitingJITTicket") == ticket {
-                let waitingPID = Int32(defaults.integer(forKey: "LCWorkerWaitingJITPID"))
-                if waitingPID > 1 {
-                    didInvokeRootHelper = true
-                    let rc = LCWorkerBridge.enableJIT(forPID: waitingPID)
-                    if rc != 0 {
-                        defaults.set(ticket, forKey: "LCWorkerJITHelperAborted")
-                        defaults.synchronize()
-                        shouldFallback = true
-                    }
-                }
-            }
-
-            if tryRootJIT && !didFallbackToTrollStore &&
-               (shouldFallback || defaults.string(forKey: "LCLaunchWorkerSelfJITFailed") == ticket) {
-                markSelfJITUnavailable()
-                didFallbackToTrollStore = true
-                NSLog("[LCWorker] root JIT helper failed for worker=%@, bringing host to foreground and falling back to TrollStore JIT", slot.bundleId)
-                _ = LCWorkerBridge.terminateApplication(withBundleId: slot.bundleId, pid: 0)
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                LCWorkerBridge.bringHostToForeground()
-                try? await Task.sleep(nanoseconds: 450_000_000)
-                writeTicket(ticket)
-                let fallbackIssued = LCWorkerBridge.launchApplication(withBundleId: slot.bundleId, viaTrollStoreJIT: true)
-                if !fallbackIssued {
-                    clearPendingTicketIfMatches(ticket)
-                    releaseKeepAliveIfIdle()
-                    NSLog("[LCWorker] TrollStore JIT fallback FAILED for worker=%@", slot.bundleId)
-                    throw "Failed to launch worker app \(slot.bundleId)."
-                }
             }
         }
 
