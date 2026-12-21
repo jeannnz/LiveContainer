@@ -786,12 +786,35 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
 #pragma mark - Worker LC Floating Control Pill (iOS 15 TrollStore Multi-LC)
 
+static const CGFloat kLCWorkerPillHeight = 36.0;
+static const CGFloat kLCWorkerPillMinWidth = 64.0;
+static const CGFloat kLCWorkerPillHorizontalPadding = 12.0;
+
+static NSInteger LCParsePositiveKingdomValue(id value) {
+    if ([value isKindOfClass:NSNumber.class]) {
+        NSInteger v = [(NSNumber *)value integerValue];
+        return v > 0 ? v : 0;
+    }
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *trimmed = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length == 0) return 0;
+        NSInteger v = [trimmed integerValue];
+        if (v > 0) return v;
+        double d = [trimmed doubleValue];
+        if (d > 0.0) return (NSInteger)d;
+    }
+    return 0;
+}
+
 @interface LCWorkerOverlayWindow : UIWindow
 @end
 
 @interface LCWorkerOverlayViewController : UIViewController
 @property (nonatomic, strong) UIButton *pillButton;
 @property (nonatomic, weak) UIWindow *previousKeyWindow;
+@property (nonatomic, assign) BOOL hasPositionedPill;
+@property (nonatomic, assign) NSInteger currentKingdomId;
+@property (nonatomic, strong) NSTimer *kingdomPollTimer;
 @end
 
 @implementation LCWorkerOverlayWindow
@@ -827,22 +850,28 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     return YES;
 }
 
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.kingdomPollTimer invalidate];
+    self.kingdomPollTimer = nil;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.clearColor;
     self.view.userInteractionEnabled = YES;
 
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-    btn.frame = CGRectMake(0, 0, 48.0, 28.0);
+    btn.frame = CGRectMake(0, 0, kLCWorkerPillMinWidth, kLCWorkerPillHeight);
     btn.userInteractionEnabled = YES;
-    btn.layer.cornerRadius = 14.0;
-    btn.layer.borderWidth = 0.75;
-    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    btn.layer.cornerRadius = kLCWorkerPillHeight * 0.5;
+    btn.layer.borderWidth = 1.0;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
     btn.clipsToBounds = YES;
-    btn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.68];
+    btn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.74];
     [btn setTitle:@"WOS" forState:UIControlStateNormal];
     [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    btn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightBold];
     [btn addTarget:self action:@selector(handlePillTap) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -850,14 +879,75 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
     [self.view addSubview:btn];
     self.pillButton = btn;
-    [self positionDefaultPillIfNeeded];
+    [self refreshKingdomDisplay];
+
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                             selector:@selector(handleUserDefaultsDidChange:)
+                                                 name:NSUserDefaultsDidChangeNotification
+                                               object:nil];
+
+    __weak typeof(self) weakSelf = self;
+    self.kingdomPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf refreshKingdomDisplay];
+    }];
+}
+
+- (void)handleUserDefaultsDidChange:(__unused NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshKingdomDisplay];
+    });
+}
+
+- (NSInteger)readCurrentKingdomId {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSInteger kid = LCParsePositiveKingdomValue([defaults objectForKey:@"__KEY_KINGDOM__"]);
+    if (kid > 0) return kid;
+    kid = LCParsePositiveKingdomValue([defaults objectForKey:@"UserInfoUpdate_ServerId"]);
+    if (kid > 0) return kid;
+
+    NSString *guestBundleId = NSUserDefaults.lcGuestAppId;
+    if (guestBundleId.length > 0) {
+        NSString *plistPath = [NSHomeDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Library/Preferences/%@.plist", guestBundleId]];
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        if ([dict isKindOfClass:NSDictionary.class]) {
+            kid = LCParsePositiveKingdomValue(dict[@"__KEY_KINGDOM__"]);
+            if (kid > 0) return kid;
+            kid = LCParsePositiveKingdomValue(dict[@"UserInfoUpdate_ServerId"]);
+            if (kid > 0) return kid;
+        }
+    }
+    return 0;
+}
+
+- (void)refreshKingdomDisplay {
+    if (!self.pillButton) return;
+    NSInteger kid = [self readCurrentKingdomId];
+    NSString *currentTitle = [self.pillButton titleForState:UIControlStateNormal];
+    if (kid == self.currentKingdomId && currentTitle.length > 0) {
+        return;
+    }
+    self.currentKingdomId = kid;
+    NSString *title = (kid > 0) ? [NSString stringWithFormat:@"#%ld", (long)kid] : @"WOS";
+    CGSize textSize = [title sizeWithAttributes:@{ NSFontAttributeName: self.pillButton.titleLabel.font }];
+    CGFloat targetW = MAX(kLCWorkerPillMinWidth, ceil(textSize.width) + kLCWorkerPillHorizontalPadding * 2.0);
+    CGPoint prevCenter = self.pillButton.center;
+    [self.pillButton setTitle:title forState:UIControlStateNormal];
+    self.pillButton.bounds = CGRectMake(0, 0, targetW, kLCWorkerPillHeight);
+    self.pillButton.center = prevCenter;
+    if (self.hasPositionedPill) {
+        [self snapButtonToEdge:self.pillButton animated:NO];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (self.pillButton && CGPointEqualToPoint(self.pillButton.center, CGPointMake(24.0, 14.0))) {
-        [self positionDefaultPillIfNeeded];
-    } else if (self.pillButton) {
+    if (!self.pillButton) return;
+    if (!self.hasPositionedPill) {
+        if (self.view.bounds.size.width > 0) {
+            [self positionDefaultPillIfNeeded];
+            self.hasPositionedPill = YES;
+        }
+    } else {
         [self snapButtonToEdge:self.pillButton animated:NO];
     }
 }
@@ -865,8 +955,9 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 - (void)positionDefaultPillIfNeeded {
     if (!self.pillButton) return;
     UIEdgeInsets insets = self.view.safeAreaInsets;
+    CGFloat halfW = self.pillButton.bounds.size.width * 0.5;
     CGFloat minY = MAX(insets.top + 52.0, 80.0);
-    self.pillButton.center = CGPointMake(self.view.bounds.size.width - insets.right - 32.0, minY);
+    self.pillButton.center = CGPointMake(self.view.bounds.size.width - insets.right - halfW - 6.0, minY);
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
@@ -912,8 +1003,12 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 
 - (void)handlePillTap {
     if (self.presentedViewController != nil) return;
-    NSLog(@"[LCWorkerOverlay] pill tapped, presenting menu");
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"WOS LC"
+    [self refreshKingdomDisplay];
+    NSString *sheetTitle = (self.currentKingdomId > 0)
+        ? [NSString stringWithFormat:@"WOS LC · 王国 #%ld", (long)self.currentKingdomId]
+        : @"WOS LC";
+    NSLog(@"[LCWorkerOverlay] pill tapped, presenting menu title=%@", sheetTitle);
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:sheetTitle
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     [sheet addAction:[UIAlertAction actionWithTitle:@"结束游戏并回收存档"
@@ -932,6 +1027,8 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     [sheet addAction:[UIAlertAction actionWithTitle:@"返回 WOS LC（保持游戏后台）"
                                               style:UIAlertActionStyleDefault
                                             handler:^(__unused UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults synchronize];
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
         [self restorePreviousKeyWindow];
         NSURL *hostURL = [NSURL URLWithString:@"livecontainer://"];
         if (hostURL) {

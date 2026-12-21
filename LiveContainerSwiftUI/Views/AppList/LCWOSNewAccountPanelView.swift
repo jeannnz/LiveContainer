@@ -16,6 +16,7 @@ struct LCWOSNewAccountPanelView: View {
     @State private var customLabel: String = ""
     @State private var showDiscardConfirm: Bool = false
     @State private var isGiftResultsExpanded: Bool = true
+    @State private var resolvedRole: LCWOSResolvedRoleInfo? = nil
 
     private var bundleId: String { appModel.bundleIdentifier }
     private var gameProfile: LCManagedGameProfile? { LCGameRegistry.profile(forBundleIdentifier: bundleId) }
@@ -26,6 +27,29 @@ struct LCWOSNewAccountPanelView: View {
     private var isRefreshing: Bool { manager.isRefreshingProfile(for: bundleId) }
     private var isRunning: Bool { manager.isRunning(for: bundleId) }
     private var hasProfile: Bool { profile?.hasValidGameAccount == true }
+    private var displayKingdomId: Int? {
+        if let kid = profile?.kingdomId, kid > 0 { return kid }
+        if let kid = resolvedRole?.kid, kid > 0 { return kid }
+        return nil
+    }
+    private var displayChiefFID: String? {
+        guard let raw = resolvedRole?.fid?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+    private var hasDisplayableProfile: Bool {
+        hasProfile || displayKingdomId != nil || displayChiefFID != nil
+    }
+
+    private func reloadResolvedRole(for containerUUID: String) {
+        resolvedRole = LCWOSGiftRedeemService.shared.resolveRoleInfo(containerUUID: containerUUID)
+    }
+
+    private func isGiftBusy(for containerUUID: String) -> Bool {
+        giftController.targetContainerUUID == containerUUID && giftController.isBusy
+    }
 
     var body: some View {
         if let session {
@@ -34,7 +58,7 @@ struct LCWOSNewAccountPanelView: View {
 
                 Divider()
 
-                if hasProfile, let profile {
+                if hasDisplayableProfile {
                     profileGrid(profile: profile)
                 } else {
                     waitingHintView
@@ -51,6 +75,10 @@ struct LCWOSNewAccountPanelView: View {
                     .disabled(isUploading)
 
                 actionBar
+
+                if gameProfile?.supportsGiftRedeem == true {
+                    giftRedeemActionButton(for: session)
+                }
             }
             .padding(14)
             .background(Color(UIColor.secondarySystemGroupedBackground))
@@ -61,7 +89,29 @@ struct LCWOSNewAccountPanelView: View {
             )
             .shadow(color: Color.black.opacity(0.05), radius: 6, y: 2)
             .onAppear {
-                Task { await manager.refreshProfile(for: appModel) }
+                reloadResolvedRole(for: session.containerUUID)
+                Task {
+                    await manager.refreshProfile(for: appModel)
+                    reloadResolvedRole(for: session.containerUUID)
+                }
+            }
+            .onChange(of: session.containerUUID) { newUUID in
+                reloadResolvedRole(for: newUUID)
+                Task {
+                    await manager.refreshProfile(for: appModel)
+                    reloadResolvedRole(for: newUUID)
+                }
+            }
+            .onChange(of: isRefreshing) { refreshing in
+                if !refreshing {
+                    reloadResolvedRole(for: session.containerUUID)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                Task {
+                    await manager.refreshProfile(for: appModel)
+                    reloadResolvedRole(for: session.containerUUID)
+                }
             }
             .alert("lc.wos.newAccount.discardTitle".loc, isPresented: $showDiscardConfirm) {
                 Button("lc.wos.newAccount.discardConfirm".loc, role: .destructive) {
@@ -98,7 +148,10 @@ struct LCWOSNewAccountPanelView: View {
             Spacer()
 
             Button {
-                Task { await manager.refreshProfile(for: appModel) }
+                Task {
+                    await manager.refreshProfile(for: appModel)
+                    reloadResolvedRole(for: session.containerUUID)
+                }
             } label: {
                 if isRefreshing {
                     ProgressView()
@@ -142,33 +195,36 @@ struct LCWOSNewAccountPanelView: View {
         .clipShape(Capsule())
     }
 
-    private func profileGrid(profile: LCLocalGamePrefsProfile) -> some View {
+    private func profileGrid(profile: LCLocalGamePrefsProfile?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if let kid = profile.kingdomId, kid > 0 {
+                if let kid = displayKingdomId, kid > 0 {
                     badgeChip(text: "#\(kid)", tint: .accentColor)
                 }
-                if let lv = profile.furnaceLv, lv > 0 {
+                if let lv = profile?.furnaceLv ?? resolvedRole?.furnaceLv, lv > 0 {
                     let badgeKey = gameProfile?.cityLevelBadgeLocKey ?? "lc.accounts.furnaceBadge %lld"
                     badgeChip(text: badgeKey.localizeWithFormat(Int64(lv)), tint: .orange)
                 }
-                if let lang = profile.gameLanguage, !lang.isEmpty {
+                if let lang = profile?.gameLanguage, !lang.isEmpty {
                     badgeChip(text: lang, tint: .secondary)
                 }
-                if let country = profile.countryCode, !country.isEmpty {
+                if let country = profile?.countryCode, !country.isEmpty {
                     badgeChip(text: country, tint: .secondary)
                 }
                 Spacer()
             }
 
             VStack(spacing: 5) {
-                if let uid = profile.uid, uid > 0 {
+                if let fid = displayChiefFID {
+                    keyValueRow(label: "lc.wos.gift.fidLabel".loc, value: fid, monospaced: true)
+                }
+                if let uid = profile?.uid, uid > 0 {
                     keyValueRow(label: "lc.accounts.detail.uid".loc, value: String(uid), monospaced: true)
                 }
-                if let fpid = profile.fpid, !fpid.isEmpty {
+                if let fpid = profile?.fpid, !fpid.isEmpty {
                     keyValueRow(label: "lc.accounts.detail.fpid".loc, value: fpid, monospaced: true)
                 }
-                if let status = profile.loginStatus, !status.isEmpty {
+                if let status = profile?.loginStatus, !status.isEmpty {
                     keyValueRow(label: "lc.accounts.detail.loginType".loc, value: status, monospaced: false)
                 }
             }
@@ -265,27 +321,73 @@ struct LCWOSNewAccountPanelView: View {
         }
     }
 
+    @ViewBuilder
+    private func giftRedeemActionButton(for session: LCWOSNewAccountSession) -> some View {
+        let busy = isGiftBusy(for: session.containerUUID)
+        let hasHistory = (giftDisplaySnapshot(for: session.containerUUID)?.items.isEmpty == false)
+        if busy {
+            Button(role: .destructive) {
+                giftController.cancelRedeem()
+            } label: {
+                Label("lc.wos.gift.stop".loc, systemImage: "stop.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isUploading || isPreparing)
+        } else {
+            Button {
+                Task {
+                    await manager.refreshProfile(for: appModel)
+                    reloadResolvedRole(for: session.containerUUID)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isGiftResultsExpanded = true
+                    }
+                    giftController.openForContainer(containerUUID: session.containerUUID, autoStart: true)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image("GiftCodeIcon")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 18, height: 18)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    Text(hasHistory ? "lc.wos.gift.redeemAgain".loc : "lc.wos.gift.title".loc)
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isUploading || isPreparing)
+        }
+    }
+
     private struct GiftDisplaySnapshot {
         let items: [LCWOSGiftRedeemItem]
         let isBusy: Bool
         let errorBanner: String?
+        let statusBanner: String?
     }
 
     private func giftDisplaySnapshot(for containerUUID: String) -> GiftDisplaySnapshot? {
         let matchesActiveTarget = (giftController.targetContainerUUID == containerUUID)
-        if matchesActiveTarget && (giftController.isBusy || !giftController.items.isEmpty || (giftController.errorBanner?.isEmpty == false)) {
+        if matchesActiveTarget && (giftController.isBusy || !giftController.items.isEmpty || (giftController.errorBanner?.isEmpty == false) || (giftController.statusBanner?.isEmpty == false)) {
             return GiftDisplaySnapshot(
                 items: giftController.items,
                 isBusy: giftController.isBusy,
-                errorBanner: giftController.errorBanner
+                errorBanner: giftController.errorBanner,
+                statusBanner: giftController.statusBanner
             )
         }
         if let rec = giftController.record(for: containerUUID),
-           (!rec.items.isEmpty || (rec.errorBanner?.isEmpty == false)) {
+           (!rec.items.isEmpty || (rec.errorBanner?.isEmpty == false) || (rec.statusBanner?.isEmpty == false)) {
             return GiftDisplaySnapshot(
                 items: rec.items,
                 isBusy: false,
-                errorBanner: rec.errorBanner
+                errorBanner: rec.errorBanner,
+                statusBanner: rec.statusBanner
             )
         }
         return nil
@@ -372,6 +474,17 @@ struct LCWOSNewAccountPanelView: View {
                         Text(verbatim: err)
                             .font(.caption2)
                             .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if let status = snapshot.statusBanner, !status.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                            .padding(.top, 1)
+                        Text(verbatim: status)
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
